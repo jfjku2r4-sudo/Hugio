@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import '../l10n.dart';
-import '../services/update_service.dart';
 import '../widgets.dart';
 import 'settings_developer_screen.dart';
 
@@ -36,16 +35,6 @@ class _DeveloperScreenState extends State<DeveloperScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          Card(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-            child: ListTile(
-              leading: const Icon(Icons.system_update_rounded),
-              title: Text(tr(context, 'التحقق من التحديثات', 'Check for updates')),
-              subtitle: Text(tr(context, 'النسخة الحالية: v${UpdateService.buildNumber}', 'Current version: v${UpdateService.buildNumber}')),
-              onTap: () => UpdateService.check(context, manual: true),
-            ),
-          ),
-          const SizedBox(height: 12),
           Card(
             color: cs.primaryContainer,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),

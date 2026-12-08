@@ -3,7 +3,6 @@ import '../l10n.dart';
 import '../services/local_db.dart';
 import '../services/notification_service.dart';
 import '../services/sync_service.dart';
-import '../services/update_service.dart';
 import 'studio_screen.dart';
 import 'pomodoro_schedule_screen.dart';
 import 'friends_challenge_screen.dart';
@@ -27,9 +26,6 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _startSync();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) UpdateService.check(context);
-    });
   }
 
   @override
