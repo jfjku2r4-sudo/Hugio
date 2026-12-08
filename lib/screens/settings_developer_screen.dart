@@ -39,6 +39,7 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
   bool _checking = false;
   bool _notif = true;
   bool _uploading = false;
+  bool _verified = false;
 
   @override
   void initState() {
@@ -69,6 +70,12 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
       if (saved.isNotEmpty) _models = saved;
       if (!_models.contains(_selectedModel)) _models = [_selectedModel, ..._models];
     });
+    // حالة التوثيق (من verified/{رقمي} في Firebase)
+    final code = (u?['unique_code'] ?? '').toString();
+    if (code.isNotEmpty) {
+      final prof = await OnlineSyncService.profileWithAvatar(code, force: true);
+      if (mounted) setState(() => _verified = prof['verified'] == true);
+    }
   }
 
   /// تغيير صورتي: تُحفظ على الجهاز وتُرفع للسحابة فتظهر لكل أصدقائي
@@ -245,8 +252,11 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text((_user?['name'] ?? '').toString(),
-                            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                        NameWithBadge(
+                          name: (_user?['name'] ?? '').toString(),
+                          verified: _verified,
+                          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                        ),
                         const SizedBox(height: 2),
                         Text('${tr(context, 'رقمي الخاص', 'My number')}: ${_user?['unique_code'] ?? ''}',
                             textDirection: TextDirection.ltr),
