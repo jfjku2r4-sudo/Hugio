@@ -1,1 +1,40 @@
-
+{
+  "rules": {
+    "users": {
+      "$code": {
+        ".read": true,
+        ".write": "!data.exists()",
+        ".validate": "newData.hasChildren(['code', 'name']) && newData.child('code').val() == $code"
+      }
+    },
+    "avatars": {
+      "$code": {
+        ".read": true,
+        ".write": true,
+        ".validate": "newData.isString() && newData.val().length < 200000"
+      }
+    },
+    "verified": {
+      "$code": {
+        ".read": true,
+        ".write": false
+      }
+    },
+    "comments": {
+      ".read": true,
+      "$id": {
+        ".write": "!data.exists() && newData.exists()",
+        ".validate": "newData.hasChildren(['code', 'name', 'text', 'ts']) && newData.child('text').isString() && newData.child('text').val().length <= 400"
+      }
+    },
+    "inbox": {
+      "$code": {
+        ".read": true,
+        "$msg": {
+          ".write": "!data.exists() || !newData.exists()",
+          ".validate": "newData.hasChildren(['from', 'body', 'ts']) && newData.child('body').isString() && newData.child('body').val().length < 5000"
+        }
+      }
+    }
+  }
+}
