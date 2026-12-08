@@ -1,10 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'dart:convert';
 import 'package:pdf/widgets.dart' as pw;
 import '../l10n.dart';
-import '../saved_results.dart';
 import '../services/ai_service.dart';
 import '../services/local_db.dart';
 import '../services/session.dart';
@@ -14,6 +13,7 @@ import 'chat_screen.dart';
 import 'questions_screen.dart';
 import 'quiz_screens.dart';
 import 'search_screen.dart';
+import 'tool_hub_screen.dart';
 
 class StudioScreen extends StatefulWidget {
   const StudioScreen({super.key});
@@ -73,6 +73,56 @@ class _StudioScreenState extends State<StudioScreen> {
 
   void _push(Widget w) => Navigator.of(context).push(MaterialPageRoute(builder: (_) => w));
 
+  Future<void> _showResult(String title, String text,
+      {String file = 'result.txt', String? hint, String? tool}) async {
+    final blocks = [ResultBlock('', text)];
+    if (tool != null) await saveTextOutput(tool, title, blocks);
+    if (!mounted) return;
+    _push(ResultScreen(title: title, blocks: blocks, fileName: file, hint: hint));
+  }
+
+  Future<void> _showBlocks(String tool, String title, List<ResultBlock> blocks,
+      {String file = 'result.txt', String? hint}) async {
+    await saveTextOutput(tool, title, blocks);
+    if (!mounted) return;
+    _push(ResultScreen(title: title, blocks: blocks, fileName: file, hint: hint));
+  }
+
+  /// يفتح ناتجًا نصيًا قديمًا محفوظًا
+  Future<void> _openText(Map<String, dynamic> row) async {
+    if (!mounted) return;
+    _push(ResultScreen(
+      title: row['title'].toString(),
+      blocks: decodeBlocks(row['body'].toString()),
+      fileName: '${row['tool']}.txt',
+    ));
+  }
+
+  void _hub({
+    required String tool,
+    required String title,
+    required IconData icon,
+    required Color color,
+    required String newLabel,
+    required Future<void> Function() onCreate,
+    Future<void> Function(Map<String, dynamic> row)? onOpen,
+  }) {
+    _push(ToolHubScreen(
+      tool: tool,
+      title: title,
+      icon: icon,
+      color: color,
+      newLabel: newLabel,
+      onCreate: onCreate,
+      onOpen: onOpen ?? _openText,
+    ));
+  }
+
+  Future<void> _bindAndRun(Map<String, dynamic> row, void Function() then) async {
+    await bindOutputContent(row, _loadSaved);
+    if (mounted) then();
+  }
+
   String _mimeFor(String ext) {
     switch (ext.toLowerCase()) {
       case 'pdf':
@@ -127,8 +177,9 @@ class _StudioScreenState extends State<StudioScreen> {
       units = units.where((u) => u.text.isNotEmpty).toList();
       if (units.isEmpty) throw Exception(ar ? 'لم أجد نصًا في الملفات.' : 'No text found in the files.');
       _ss.setContent(newUnits: units, kind: allImg ? 'image' : 'page', src: 'files', newFiles: items);
-      _ss.contentId = await LocalDB.instance
-          .saveContent(items.map((f) => f.name).join(' + '), 'files', _ss.storageText);
+      final title = items.map((f) => f.name).join(' + ');
+      final cid = await LocalDB.instance.saveContent(title, 'files', _ss.storageText);
+      _ss.bind(cid, title);
       if (mounted) {
         toast(context, ar ? '✅ تم استخراج ${_ss.content.length} حرف' : '✅ Extracted ${_ss.content.length} characters');
       }
@@ -188,7 +239,8 @@ class _StudioScreenState extends State<StudioScreen> {
           : 'Could not extract speech from the video (no audible speech, or the model does not support video).');
     }
     _ss.setContent(newUnits: units, kind: 'video', src: 'video');
-    _ss.contentId = await LocalDB.instance.saveContent(title, type, _ss.storageText);
+    final cid = await LocalDB.instance.saveContent(title, type, _ss.storageText);
+    _ss.bind(cid, title);
     if (mounted) {
       toast(context, ar ? '✅ تم استخراج ${units.length} مقطع' : '✅ Extracted ${units.length} segments');
     }
@@ -196,89 +248,43 @@ class _StudioScreenState extends State<StudioScreen> {
 
   // ------------------------------------------------------------ الإجراءات
 
-  /// زر أداة: لو فيه نتائج محفوظة سابقًا تظهر (مع إنشاء جديد)، وكل ناتج جديد يُحفظ داخل الزر نفسه ولا يُحذف إلا بيدك
-  Future<void> _tool({
-    required String kind,
-    required String heading,
-    required String newLabel,
-    required Future<void> Function() onNew,
-  }) {
-    return showSavedOrCreate(
-      context,
-      contentId: _ss.contentId,
-      kind: kind,
-      heading: heading,
-      newLabel: newLabel,
-      onNew: onNew,
-      onOpen: (row) async {
-        if (mounted) _push(resultScreenFromRow(row));
-      },
-    );
-  }
-
-  /// يحفظ نتيجة ويعرضها
-  Future<void> _saveAndShow(String kind, String title, List<ResultBlock> blocks,
-      {String file = 'result.txt', String? hint}) async {
-    await saveBlocksResult(_ss.contentId, kind, title, blocks, file: file, hint: hint);
-    if (mounted) _push(ResultScreen(title: title, blocks: blocks, fileName: file, hint: hint));
-  }
-
-  Future<void> _summary() => _tool(
-        kind: 'summary',
-        heading: tr(context, '📄 الملخصات المحفوظة', '📄 Saved summaries'),
-        newLabel: tr(context, 'إنشاء ملخص جديد', 'Create a new summary'),
-        onNew: _newSummary,
-      );
-
-  Future<void> _newSummary() async {
+  Future<void> _summary() async {
     final cfg = await _cfg();
     if (cfg == null) return;
-    final title = tr(context, 'الملخص', 'Summary');
     await _run(tr(context, 'جارٍ إنشاء الملخص...', 'Creating the summary...'), () async {
       final s = await ContentEngine.summarize(cfg, _ss.content);
-      await _saveAndShow('summary', title, [ResultBlock('', s)], file: 'summary.txt');
+      if (mounted) await _showResult(tr(context, 'الملخص', 'Summary'), s, file: 'summary.txt', tool: 'summary');
     });
   }
 
-  Future<void> _videoPrompt() => _tool(
-        kind: 'video_prompt',
-        heading: tr(context, '🎬 البرومبتات المحفوظة', '🎬 Saved prompts'),
-        newLabel: tr(context, 'إنشاء برومبت جديد', 'Create a new prompt'),
-        onNew: _newVideoPrompt,
-      );
-
-  Future<void> _newVideoPrompt() async {
+  Future<void> _videoPrompt() async {
     final cfg = await _cfg();
     if (cfg == null) return;
-    final title = tr(context, 'برومبت شرح المحتوى في فيديو', 'Video explainer prompt');
-    final hint = tr(context, 'انسخ البرومبت والصقه في أداة توليد الفيديو.', 'Copy this prompt into a video generator.');
     await _run(tr(context, 'جارٍ كتابة البرومبت...', 'Writing the prompt...'), () async {
       final s = await ContentEngine.writePrompt(cfg, videoExplainPrompt(_ss.content), temp: 0.6);
-      await _saveAndShow('video_prompt', title, [ResultBlock('', s)], file: 'video_prompt.txt', hint: hint);
+      if (mounted) {
+        await _showResult(tr(context, 'برومبت شرح المحتوى في فيديو', 'Video explainer prompt'), s,
+            tool: 'video',
+            file: 'video_prompt.txt',
+            hint: tr(context, 'انسخ البرومبت والصقه في أداة توليد الفيديو.', 'Copy this prompt into a video generator.'));
+      }
     });
   }
 
-  Future<void> _imagePrompt(String key) {
-    final st = imgStyles[key]!;
-    final label = isAr(context) ? st[0] : st[1];
-    return _tool(
-      kind: 'img_$key',
-      heading: tr(context, '🖼️ المحفوظ: $label', '🖼️ Saved: $label'),
-      newLabel: tr(context, 'إنشاء برومبت جديد', 'Create a new prompt'),
-      onNew: () => _newImagePrompt(key),
-    );
-  }
-
-  Future<void> _newImagePrompt(String key) async {
+  Future<void> _imagePrompt(String key) async {
     final cfg = await _cfg();
     if (cfg == null) return;
     final st = imgStyles[key]!;
     final label = isAr(context) ? st[0] : st[1];
-    final hint = tr(context, 'انسخ البرومبت والصقه في أداة توليد الصور.', 'Copy this prompt into an image generator.');
     await _run(tr(context, 'جارٍ تجهيز برومبت الصورة...', 'Preparing the image prompt...'), () async {
       final s = await ContentEngine.writePrompt(
           cfg, imagePromptRequest(st[2], _ss.content, dense: key == 'mgraph'));
-      await _saveAndShow('img_$key', label, [ResultBlock('', s)], file: 'image_prompt.txt', hint: hint);
+      if (mounted) {
+        await _showResult(label, s,
+            tool: 'image',
+            file: 'image_prompt.txt',
+            hint: tr(context, 'انسخ البرومبت والصقه في أداة توليد الصور.', 'Copy this prompt into an image generator.'));
+      }
     });
   }
 
@@ -298,14 +304,7 @@ class _StudioScreenState extends State<StudioScreen> {
     });
   }
 
-  Future<void> _pagePrompts() => _tool(
-        kind: 'pdf_pages',
-        heading: tr(context, '📑 المحفوظ', '📑 Saved'),
-        newLabel: tr(context, 'إنشاء برومبتات جديدة', 'Create new prompts'),
-        onNew: _newPagePrompts,
-      );
-
-  Future<void> _newPagePrompts() async {
+  Future<void> _pagePrompts() async {
     final ctrl = TextEditingController(text: '4');
     final n = await showDialog<int>(
       context: context,
@@ -333,8 +332,8 @@ class _StudioScreenState extends State<StudioScreen> {
           tr(context, 'برومبت صفحة ${i + 1}/${pages.length}', 'Page prompt ${i + 1}/${pages.length}'),
           pagePrompt(i + 1, pages.length, pages[i])));
     }
-    await _saveAndShow(
-      'pdf_pages',
+    await _showBlocks(
+      'pdf',
       tr(context, 'برومبت لكل صفحة PDF', 'One prompt per PDF page'),
       blocks,
       file: 'prompts.txt',
@@ -389,18 +388,11 @@ class _StudioScreenState extends State<StudioScreen> {
                   subtitle: Text(tr(ctx, 'برومبت للصقه في ChatGPT', 'Prompt to paste into ChatGPT')),
                   onTap: () {
                     Navigator.pop(ctx);
-                    final label = ar ? e.value[0] : e.value[1];
-                    _tool(
-                      kind: 'file_${e.key}',
-                      heading: tr(context, '📁 المحفوظ: $label', '📁 Saved: $label'),
-                      newLabel: tr(context, 'إنشاء جديد', 'Create new'),
-                      onNew: () => _saveAndShow(
-                        'file_${e.key}',
-                        label,
-                        [for (final c in chunks(filePrompt(_ss.content, e.value[2]))) ResultBlock('', c)],
-                        file: 'file_prompt.txt',
-                      ),
-                    );
+                    final blocks = [
+                      for (final c in chunks(filePrompt(_ss.content, e.value[2])))
+                        ResultBlock('', c)
+                    ];
+                    _showBlocks('pdf', ar ? e.value[0] : e.value[1], blocks, file: 'file_prompt.txt');
                   },
                 ),
               ListTile(
@@ -408,17 +400,8 @@ class _StudioScreenState extends State<StudioScreen> {
                 subtitle: Text(tr(ctx, 'برومبت للصقه في ChatGPT', 'Prompt to paste into ChatGPT')),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _tool(
-                    kind: 'pdf_text',
-                    heading: tr(context, '📝 المحفوظ', '📝 Saved'),
-                    newLabel: tr(context, 'إنشاء جديد', 'Create new'),
-                    onNew: () => _saveAndShow(
-                      'pdf_text',
-                      tr(context, 'برومبت ملف نصي', 'Text document prompt'),
-                      [ResultBlock('', pdfPrompt(_ss.content))],
-                      file: 'pdf_prompt.txt',
-                    ),
-                  );
+                  _showResult(tr(context, 'برومبت ملف نصي', 'Text document prompt'),
+                      pdfPrompt(_ss.content), file: 'pdf_prompt.txt', tool: 'pdf');
                 },
               ),
               ListTile(
@@ -434,96 +417,6 @@ class _StudioScreenState extends State<StudioScreen> {
       },
     );
   }
-
-  // ------------------------------------------------------------ أدوات بحفظ دائم
-
-  Future<void> _quizTool() => showSavedOrCreate(
-        context,
-        contentId: _ss.contentId,
-        kind: 'quiz',
-        heading: tr(context, '📝 الاختبارات المحفوظة', '📝 Saved quizzes'),
-        newLabel: tr(context, 'إنشاء اختبار جديد', 'Create a new quiz'),
-        describe: (r) {
-          var sub = savedStamp(r);
-          try {
-            final d = jsonDecode(r['data'].toString()) as Map;
-            final total = (d['quizzes'] as Map).values.fold<int>(0, (a, l) => a + (l as List).length);
-            sub = '${savedStamp(r)}  •  ${tr(context, '$total سؤال', '$total questions')}';
-          } catch (_) {}
-          return SavedLabel(r['title'].toString(), sub);
-        },
-        onNew: () async {
-          if (mounted) _push(const QuizConfigScreen());
-        },
-        onOpen: (row) async {
-          try {
-            final d = jsonDecode(row['data'].toString()) as Map;
-            final st = d['settings'] as Map;
-            final settings = QuizSettings(
-              mode: st['mode'].toString(),
-              level: st['level'].toString(),
-              n: (st['n'] as num).toInt(),
-              hints: (st['hints'] as num).toInt(),
-            );
-            _ss.quizzes = {
-              for (final e in (d['quizzes'] as Map).entries)
-                e.key.toString(): [for (final q in e.value as List) Map<String, dynamic>.from(q as Map)]
-            };
-            _ss.scores = {};
-            _ss.quizHints = settings.hints;
-            if (mounted) _push(QuizHubScreen(settings: settings));
-          } catch (_) {
-            if (mounted) toast(context, tr(context, 'تعذر فتح هذا الاختبار', 'Could not open this quiz'));
-          }
-        },
-      );
-
-  Future<void> _chatTool() => showSavedOrCreate(
-        context,
-        contentId: _ss.contentId,
-        kind: 'chat',
-        heading: tr(context, '💬 المحادثات المحفوظة', '💬 Saved conversations'),
-        newLabel: tr(context, 'محادثة جديدة', 'New conversation'),
-        describe: (r) {
-          var sub = savedStamp(r);
-          try {
-            final d = jsonDecode(r['data'].toString()) as List;
-            sub = '${savedStamp(r)}  •  ${tr(context, '${d.length} رسالة', '${d.length} messages')}';
-          } catch (_) {}
-          return SavedLabel(r['title'].toString(), sub);
-        },
-        onNew: () async {
-          _ss.chat = [];
-          if (mounted) _push(const AiChatScreen());
-        },
-        onOpen: (row) async {
-          try {
-            final d = jsonDecode(row['data'].toString()) as List;
-            _ss.chat = [for (final m in d) Map<String, String>.from(m as Map)];
-            if (mounted) _push(AiChatScreen(resultId: row['id'] as int?));
-          } catch (_) {
-            if (mounted) toast(context, tr(context, 'تعذر فتح هذه المحادثة', 'Could not open this conversation'));
-          }
-        },
-      );
-
-  Future<void> _searchTool() => _tool(
-        kind: 'search',
-        heading: tr(context, '🔎 نتائج البحث المحفوظة', '🔎 Saved searches'),
-        newLabel: tr(context, 'بحث جديد', 'New search'),
-        onNew: () async {
-          if (mounted) _push(const SearchScreen());
-        },
-      );
-
-  Future<void> _questionsTool() => _tool(
-        kind: 'questions',
-        heading: tr(context, '❓ الأسئلة المحفوظة', '❓ Saved questions'),
-        newLabel: tr(context, 'استخراج أسئلة جديد', 'Extract new questions'),
-        onNew: () async {
-          if (mounted) _push(const QuestionsScreen());
-        },
-      );
 
   Future<void> _library() async {
     final rows = List<Map<String, dynamic>>.from(await LocalDB.instance.getAllContents());
@@ -582,40 +475,226 @@ class _StudioScreenState extends State<StudioScreen> {
     final ar = isAr(context);
     final units = video ? parseTimed(raw) : parsePages(raw, ar ? 'صفحة' : 'Page');
     _ss.setContent(newUnits: units, kind: video ? 'video' : 'page', src: video ? 'video' : 'files');
-    _ss.contentId = r['id'] as int?;
+    _ss.bind(r['id'] as int?, r['title'].toString());
     toast(context, tr(context, 'تم تحميل المحتوى المحفوظ', 'Saved content loaded'));
   }
 
   // ------------------------------------------------------------ الواجهة
+
+  Future<void> _lessonDialog() async {
+    final lessonCtrl = TextEditingController();
+    final gradeCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(tr(ctx, 'درس من الاسم والصف', 'Lesson from name & grade')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: lessonCtrl,
+              decoration: InputDecoration(labelText: tr(ctx, 'اسم الدرس', 'Lesson name')),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: gradeCtrl,
+              decoration: InputDecoration(
+                  labelText: tr(ctx, 'الصف الدراسي', 'School grade'),
+                  hintText: tr(ctx, 'مثال: الصف الثاني الثانوي', 'e.g. Grade 10')),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr(ctx, 'إلغاء', 'Cancel'))),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr(ctx, 'إنشاء الدرس', 'Create lesson'))),
+        ],
+      ),
+    );
+    final lesson = lessonCtrl.text.trim();
+    final grade = gradeCtrl.text.trim();
+    if (ok != true || lesson.isEmpty || !mounted) return;
+    final cfg = await _cfg();
+    if (cfg == null || !mounted) return;
+    final ar = isAr(context);
+    await _run(tr(context, 'جارٍ إنشاء الدرس...', 'Creating the lesson...'), () async {
+      final text = await ContentEngine.generateLesson(cfg, lesson, grade.isEmpty ? 'general' : grade, ar);
+      if (text.trim().isEmpty) throw Exception(ar ? 'لم يتم إنشاء نص.' : 'No text was generated.');
+      _ss.setContent(newUnits: [Unit(lesson, text.trim())], kind: 'page', src: 'lesson');
+      final title = grade.isEmpty ? lesson : '$lesson - $grade';
+      final cid = await LocalDB.instance.saveContent(title, 'lesson', _ss.storageText);
+      _ss.bind(cid, title);
+      if (mounted) toast(context, ar ? '✅ تم إنشاء الدرس، جرّب الملخص أو الاختبار' : '✅ Lesson ready — try Summary or Quiz');
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final has = _ss.hasContent;
     final tiles = <Widget>[
-      ActionTile(icon: Icons.summarize_rounded, label: tr(context, 'ملخص', 'Summary'), color: const Color(0xFF7C3AED), onTap: _busy ? null : _summary),
-      ActionTile(icon: Icons.quiz_rounded, label: tr(context, 'إنشاء اختبار', 'Create quiz'), color: const Color(0xFFEF4444), onTap: _busy ? null : _quizTool),
-      ActionTile(icon: Icons.forum_rounded, label: tr(context, 'اسأل عن الملف', 'Ask about it'), color: const Color(0xFF0EA5E9), onTap: _busy ? null : _chatTool),
-      ActionTile(icon: Icons.search_rounded, label: tr(context, 'بحث في المحتوى', 'Search content'), color: const Color(0xFF10B981), onTap: _busy ? null : _searchTool),
-      ActionTile(icon: Icons.image_rounded, label: tr(context, 'برومبت صورة', 'Image prompt'), color: const Color(0xFFF59E0B), onTap: _busy ? null : _imageSheet),
-      ActionTile(icon: Icons.movie_creation_rounded, label: tr(context, 'برومبت شرح فيديو', 'Video prompt'), color: const Color(0xFFEC4899), onTap: _busy ? null : _videoPrompt),
-      ActionTile(icon: Icons.picture_as_pdf_rounded, label: tr(context, 'ملفات PDF', 'PDF files'), color: const Color(0xFFDC2626), onTap: _busy ? null : _fileSheet),
-      if (_ss.hasImages)
-        ActionTile(icon: Icons.help_center_rounded, label: tr(context, 'أسئلة الصور', 'Image questions'), color: const Color(0xFF6366F1), onTap: _busy ? null : _questionsTool),
+      ActionTile(
+        icon: Icons.auto_stories_rounded,
+        label: tr(context, 'درس بالاسم والصف', 'Lesson by name'),
+        color: const Color(0xFF8B5CF6),
+        onTap: _busy ? null : _lessonDialog,
+      ),
+      ActionTile(
+        icon: Icons.summarize_rounded,
+        label: tr(context, 'ملخص', 'Summary'),
+        color: const Color(0xFF7C3AED),
+        onTap: _busy
+            ? null
+            : () => _hub(
+                  tool: 'summary',
+                  title: tr(context, 'الملخصات', 'Summaries'),
+                  icon: Icons.summarize_rounded,
+                  color: const Color(0xFF7C3AED),
+                  newLabel: tr(context, 'ملخص جديد', 'New summary'),
+                  onCreate: _summary,
+                ),
+      ),
+      ActionTile(
+        icon: Icons.quiz_rounded,
+        label: tr(context, 'اختبارات', 'Quizzes'),
+        color: const Color(0xFFEF4444),
+        onTap: _busy
+            ? null
+            : () => _hub(
+                  tool: 'quiz',
+                  title: tr(context, 'الاختبارات', 'Quizzes'),
+                  icon: Icons.quiz_rounded,
+                  color: const Color(0xFFEF4444),
+                  newLabel: tr(context, 'اختبار جديد', 'New quiz'),
+                  onCreate: () async => _push(const QuizConfigScreen()),
+                  onOpen: (row) => _bindAndRun(row, () => openSavedQuiz(context, row)),
+                ),
+      ),
+      ActionTile(
+        icon: Icons.forum_rounded,
+        label: tr(context, 'اسأل عن الملف', 'Ask about it'),
+        color: const Color(0xFF0EA5E9),
+        onTap: _busy
+            ? null
+            : () => _hub(
+                  tool: 'chat',
+                  title: tr(context, 'المحادثات', 'Chats'),
+                  icon: Icons.forum_rounded,
+                  color: const Color(0xFF0EA5E9),
+                  newLabel: tr(context, 'محادثة جديدة', 'New chat'),
+                  onCreate: () async {
+                    _ss.chat = [];
+                    _ss.chatOutputId = null;
+                    _push(const AiChatScreen());
+                  },
+                  onOpen: (row) => _bindAndRun(row, () {
+                    final d = jsonDecode(row['body'].toString()) as List;
+                    _ss.chat = [
+                      for (final m in d)
+                        {'role': (m['role'] ?? 'user').toString(), 'text': (m['text'] ?? '').toString()}
+                    ];
+                    _ss.chatOutputId = row['id'] as int;
+                    _push(const AiChatScreen());
+                  }),
+                ),
+      ),
+      ActionTile(
+        icon: Icons.search_rounded,
+        label: tr(context, 'بحث في المحتوى', 'Search content'),
+        color: const Color(0xFF10B981),
+        onTap: _busy
+            ? null
+            : () => _hub(
+                  tool: 'search',
+                  title: tr(context, 'عمليات البحث', 'Searches'),
+                  icon: Icons.search_rounded,
+                  color: const Color(0xFF10B981),
+                  newLabel: tr(context, 'بحث جديد', 'New search'),
+                  onCreate: () async => _push(const SearchScreen()),
+                ),
+      ),
+      ActionTile(
+        icon: Icons.image_rounded,
+        label: tr(context, 'برومبت صورة', 'Image prompt'),
+        color: const Color(0xFFF59E0B),
+        onTap: _busy
+            ? null
+            : () => _hub(
+                  tool: 'image',
+                  title: tr(context, 'برومبتات الصور', 'Image prompts'),
+                  icon: Icons.image_rounded,
+                  color: const Color(0xFFF59E0B),
+                  newLabel: tr(context, 'برومبت صورة جديد', 'New image prompt'),
+                  onCreate: () async => _imageSheet(),
+                ),
+      ),
+      ActionTile(
+        icon: Icons.movie_creation_rounded,
+        label: tr(context, 'برومبت شرح فيديو', 'Video prompt'),
+        color: const Color(0xFFEC4899),
+        onTap: _busy
+            ? null
+            : () => _hub(
+                  tool: 'video',
+                  title: tr(context, 'برومبتات الفيديو', 'Video prompts'),
+                  icon: Icons.movie_creation_rounded,
+                  color: const Color(0xFFEC4899),
+                  newLabel: tr(context, 'برومبت فيديو جديد', 'New video prompt'),
+                  onCreate: _videoPrompt,
+                ),
+      ),
+      ActionTile(
+        icon: Icons.picture_as_pdf_rounded,
+        label: tr(context, 'ملفات PDF', 'PDF files'),
+        color: const Color(0xFFDC2626),
+        onTap: _busy
+            ? null
+            : () => _hub(
+                  tool: 'pdf',
+                  title: tr(context, 'برومبتات PDF', 'PDF prompts'),
+                  icon: Icons.picture_as_pdf_rounded,
+                  color: const Color(0xFFDC2626),
+                  newLabel: tr(context, 'ملف / برومبت جديد', 'New file / prompt'),
+                  onCreate: () async => _fileSheet(),
+                ),
+      ),
+      ActionTile(
+        icon: Icons.help_center_rounded,
+        label: tr(context, 'أسئلة الصور', 'Image questions'),
+        color: const Color(0xFF6366F1),
+        onTap: _busy
+            ? null
+            : () => _hub(
+                  tool: 'questions',
+                  title: tr(context, 'أسئلة الصور', 'Image questions'),
+                  icon: Icons.help_center_rounded,
+                  color: const Color(0xFF6366F1),
+                  newLabel: tr(context, 'استخراج أسئلة جديدة', 'Extract new questions'),
+                  onCreate: () async {
+                    if (!_ss.hasImages) {
+                      toast(context, tr(context, 'ارفع صور امتحان أولًا', 'Upload exam images first'));
+                      return;
+                    }
+                    _push(const QuestionsScreen());
+                  },
+                ),
+      ),
       ActionTile(
         icon: Icons.text_snippet_rounded,
         label: tr(context, 'النص المستخرج', 'Extracted text'),
         color: const Color(0xFF14B8A6),
         onTap: _busy
             ? null
-            : () => _push(ResultScreen(
+            : () {
+                if (!has) {
+                  _library();
+                  return;
+                }
+                _push(ResultScreen(
                   title: tr(context, 'النص المستخرج', 'Extracted text'),
-                  blocks: [
-                    for (final u in _ss.units)
-                      ResultBlock(u.label, u.text)
-                  ],
+                  blocks: [for (final u in _ss.units) ResultBlock(u.label, u.text)],
                   fileName: 'extracted.txt',
-                )),
+                ));
+              },
       ),
     ];
 
@@ -720,15 +799,15 @@ class _StudioScreenState extends State<StudioScreen> {
             Card(
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
               child: Padding(
-                padding: const EdgeInsets.all(20),
+                padding: const EdgeInsets.all(16),
                 child: Text(
-                  tr(context, 'بعد استخراج المحتوى ستظهر هنا كل الأدوات: ملخص، اختبارات، محادثة، بحث، برومبتات، وأكثر.',
-                      'After extracting content, all tools appear here: summary, quizzes, chat, search, prompts and more.'),
+                  tr(context, 'استخرج محتوى جديدًا من الأعلى، أو افتح محتوى قديمًا من زر المحفوظات ⟲. وكل أداة أدناه تحفظ نواتجها القديمة لتعود لها في أي وقت.',
+                      'Extract new content above, or load old content with the history button ⟲. Every tool below keeps its old results so you can come back to them.'),
                   textAlign: TextAlign.center,
                 ),
               ),
-            )
-          else ...[
+            ),
+          if (has) ...[
             Card(
               color: cs.primaryContainer,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
@@ -745,17 +824,17 @@ class _StudioScreenState extends State<StudioScreen> {
                 ),
               ),
             ),
-            const SizedBox(height: 12),
-            GridView.count(
-              crossAxisCount: 3,
-              mainAxisSpacing: 10,
-              crossAxisSpacing: 10,
-              childAspectRatio: 0.95,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              children: tiles,
-            ),
           ],
+          const SizedBox(height: 12),
+          GridView.count(
+            crossAxisCount: 3,
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+            childAspectRatio: 0.95,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            children: tiles,
+          ),
         ],
       ),
     );

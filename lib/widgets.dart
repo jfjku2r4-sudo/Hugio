@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
@@ -230,8 +229,131 @@ class ResultScreen extends StatelessWidget {
 }
 
 
-/// يفتح رابطًا خارج التطبيق (فيسبوك / إنستغرام / واتساب ...) مباشرة
-Future<void> openUrl(BuildContext context, String url) async {
+/// شارة التوثيق الزرقاء
+class VerifiedBadge extends StatelessWidget {
+  final double size;
+  const VerifiedBadge({super.key, this.size = 16});
+
+  @override
+  Widget build(BuildContext context) =>
+      Icon(Icons.verified_rounded, size: size, color: const Color(0xFF1D9BF0));
+}
+
+/// اسم مع شارة توثيق اختيارية
+class NameWithBadge extends StatelessWidget {
+  final String name;
+  final bool verified;
+  final TextStyle? style;
+  const NameWithBadge({super.key, required this.name, required this.verified, this.style});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(child: Text(name, overflow: TextOverflow.ellipsis, style: style)),
+        if (verified) ...[const SizedBox(width: 4), const VerifiedBadge()],
+      ],
+    );
+  }
+}
+
+ImageProvider? avatarProvider({String? b64, String? path, String? asset}) {
+  try {
+    if (b64 != null && b64.isNotEmpty) return MemoryImage(base64Decode(b64));
+    if (path != null && path.isNotEmpty && File(path).existsSync()) return FileImage(File(path));
+    if (asset != null && asset.isNotEmpty) return AssetImage(asset);
+  } catch (_) {}
+  return null;
+}
+
+/// يعرض الصورة بملء الشاشة (تكبير/تصغير بالأصابع) — دون أي تغيير للصورة
+void showImageViewer(BuildContext context, ImageProvider image, {String? title}) {
+  Navigator.of(context).push(PageRouteBuilder(
+    opaque: false,
+    barrierColor: Colors.black87,
+    pageBuilder: (ctx, _, __) => Scaffold(
+      backgroundColor: Colors.black87,
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        foregroundColor: Colors.white,
+        title: Text(title ?? ''),
+      ),
+      body: GestureDetector(
+        onTap: () => Navigator.of(ctx).pop(),
+        child: Center(
+          child: InteractiveViewer(
+            minScale: 0.8,
+            maxScale: 5,
+            child: Image(image: image, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.broken_image, color: Colors.white, size: 64)),
+          ),
+        ),
+      ),
+    ),
+  ));
+}
+
+/// صورة دائرية: الضغط عليها يعرض الصورة كاملة ولا يغيّرها
+class UserAvatar extends StatelessWidget {
+  final double radius;
+  final String name;
+  final String? b64;
+  final String? path;
+  final String? asset;
+  final bool verified;
+  final bool viewOnTap;
+  const UserAvatar({
+    super.key,
+    required this.name,
+    this.radius = 22,
+    this.b64,
+    this.path,
+    this.asset,
+    this.verified = false,
+    this.viewOnTap = true,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = avatarProvider(b64: b64, path: path, asset: asset);
+    final cs = Theme.of(context).colorScheme;
+    final letter = name.trim().isEmpty ? '?' : name.trim().substring(0, 1);
+    Widget avatar = CircleAvatar(
+      radius: radius,
+      backgroundColor: cs.primaryContainer,
+      foregroundImage: provider,
+      onForegroundImageError: provider == null ? null : (_, __) {},
+      child: Text(letter, style: TextStyle(fontSize: radius * 0.8, fontWeight: FontWeight.bold, color: cs.onPrimaryContainer)),
+    );
+    if (verified) {
+      avatar = Stack(
+        clipBehavior: Clip.none,
+        children: [
+          avatar,
+          PositionedDirectional(
+            end: -2,
+            bottom: -2,
+            child: Container(
+              decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
+              child: VerifiedBadge(size: radius * 0.7),
+            ),
+          ),
+        ],
+      );
+    }
+    if (provider != null && viewOnTap) {
+      return GestureDetector(
+        onTap: () => showImageViewer(context, provider, title: name),
+        child: avatar,
+      );
+    }
+    return avatar;
+  }
+}
+
+
+/// يفتح رابطًا خارج التطبيق (فيسبوك / إنستغرام / واتساب ...)
+Future<void> openLink(BuildContext context, String url) async {
   try {
     final ok = await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
     if (!ok && context.mounted) {
@@ -239,102 +361,5 @@ Future<void> openUrl(BuildContext context, String url) async {
     }
   } catch (_) {
     if (context.mounted) toast(context, tr(context, 'تعذر فتح الرابط', 'Could not open the link'));
-  }
-}
-
-/// عرض صورة بملء الشاشة (للقراءة فقط: الضغط على صورة أي مستخدم يعرضها ولا يغيّرها)
-class ImageViewerScreen extends StatelessWidget {
-  final ImageProvider image;
-  final String title;
-  const ImageViewerScreen({super.key, required this.image, this.title = ''});
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        title: Text(title),
-      ),
-      body: Center(
-        child: InteractiveViewer(
-          minScale: 0.8,
-          maxScale: 5,
-          child: Image(image: image, fit: BoxFit.contain),
-        ),
-      ),
-    );
-  }
-}
-
-/// صورة مستخدم دائرية. الضغط عليها يعرض الصورة كبيرة فقط (لا يغيّرها).
-/// المصدر: [b64] من السحابة، أو [filePath] محلي، أو أول حرف من الاسم.
-class UserAvatar extends StatelessWidget {
-  final String name;
-  final String? b64;
-  final String? filePath;
-  final double radius;
-  final bool viewable;
-  const UserAvatar({
-    super.key,
-    required this.name,
-    this.b64,
-    this.filePath,
-    this.radius = 22,
-    this.viewable = true,
-  });
-
-  ImageProvider? _provider() {
-    final path = filePath ?? '';
-    if (path.isNotEmpty && File(path).existsSync()) return FileImage(File(path));
-    final b = b64 ?? '';
-    if (b.isNotEmpty) {
-      try {
-        final Uint8List bytes = base64Decode(b);
-        return MemoryImage(bytes);
-      } catch (_) {}
-    }
-    return null;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final img = _provider();
-    final letter = name.trim().isEmpty ? '?' : name.trim().substring(0, 1);
-    final avatar = CircleAvatar(
-      radius: radius,
-      backgroundImage: img,
-      child: img == null ? Text(letter, style: TextStyle(fontSize: radius * 0.9)) : null,
-    );
-    if (img == null || !viewable) return avatar;
-    return GestureDetector(
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => ImageViewerScreen(image: img, title: name)),
-      ),
-      child: avatar,
-    );
-  }
-}
-
-/// اسم المستخدم مع علامة التوثيق الزرقاء لو كان حسابه موثّقًا
-class NameWithBadge extends StatelessWidget {
-  final String name;
-  final bool verified;
-  final TextStyle? style;
-  const NameWithBadge({super.key, required this.name, this.verified = false, this.style});
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Flexible(child: Text(name, style: style, overflow: TextOverflow.ellipsis)),
-        if (verified) ...[
-          const SizedBox(width: 4),
-          const Icon(Icons.verified_rounded, color: Color(0xFF1D9BF0), size: 18),
-        ],
-      ],
-    );
   }
 }

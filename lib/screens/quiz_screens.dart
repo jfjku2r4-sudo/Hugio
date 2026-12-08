@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../l10n.dart';
-import '../services/local_db.dart';
 import '../services/ai_service.dart';
+import '../services/local_db.dart';
 import '../services/session.dart';
 import '../services/text_utils.dart';
 import '../widgets.dart';
@@ -37,6 +37,62 @@ Future<void> generateQuizSet(AiCfg cfg, QuizSettings s) async {
   ss.quizzes = map;
   ss.scores = {};
   ss.quizHints = s.hints;
+  ss.quizOutputId = null;
+  await persistQuiz(s);
+}
+
+String _quizBody(QuizSettings s) => jsonEncode({
+      'quizzes': StudySession.I.quizzes,
+      'scores': StudySession.I.scores,
+      'hints': s.hints,
+      'mode': s.mode,
+      'level': s.level,
+      'n': s.n,
+    });
+
+/// يحفظ الاختبار الحالي (وتحدَّث نتائجه لاحقًا في نفس الصف)
+Future<void> persistQuiz(QuizSettings s) async {
+  final ss = StudySession.I;
+  try {
+    final total = ss.quizzes.values.fold<int>(0, (a, l) => a + l.length);
+    final id = ss.quizOutputId;
+    if (id == null) {
+      final n = DateTime.now();
+      String two(int v) => v.toString().padLeft(2, '0');
+      ss.quizOutputId = await LocalDB.instance.saveOutput(
+        tool: 'quiz',
+        title: '📝 $total ❓ • ${n.day}/${n.month}  ${two(n.hour)}:${two(n.minute)}',
+        body: _quizBody(s),
+        contentId: ss.contentId,
+        contentTitle: ss.contentTitle,
+      );
+    } else {
+      await LocalDB.instance.updateOutput(id, body: _quizBody(s));
+    }
+  } catch (_) {}
+}
+
+/// يفتح اختبارًا محفوظًا ليلعبه المستخدم من جديد
+void openSavedQuiz(BuildContext context, Map<String, dynamic> row) {
+  final ss = StudySession.I;
+  final d = jsonDecode(row['body'].toString()) as Map;
+  final qs = <String, List<Map<String, dynamic>>>{};
+  (d['quizzes'] as Map).forEach((k, v) {
+    qs[k.toString()] = [for (final e in (v as List)) Map<String, dynamic>.from(e as Map)];
+  });
+  final sc = <String, int>{};
+  ((d['scores'] ?? {}) as Map).forEach((k, v) => sc[k.toString()] = (v as num).toInt());
+  final s = QuizSettings(
+    mode: (d['mode'] ?? 'full').toString(),
+    level: (d['level'] ?? 'medium').toString(),
+    n: (d['n'] as num?)?.toInt() ?? 10,
+    hints: (d['hints'] as num?)?.toInt() ?? 2,
+  );
+  ss.quizzes = qs;
+  ss.scores = sc;
+  ss.quizHints = s.hints;
+  ss.quizOutputId = row['id'] as int;
+  Navigator.of(context).push(MaterialPageRoute(builder: (_) => QuizHubScreen(settings: s)));
 }
 
 // ================================================================ شاشة الإعداد
@@ -63,7 +119,6 @@ class _QuizConfigScreenState extends State<QuizConfigScreen> {
     setState(() => _busy = true);
     try {
       await generateQuizSet(cfg, _s);
-      await _saveQuiz();
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
           MaterialPageRoute(builder: (_) => QuizHubScreen(settings: _s)));
@@ -72,31 +127,6 @@ class _QuizConfigScreenState extends State<QuizConfigScreen> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
-  }
-
-  /// يحفظ الاختبار داخل زر "إنشاء اختبار" ليرجع له المستخدم لاحقًا (دائم)
-  Future<void> _saveQuiz() async {
-    final ss = StudySession.I;
-    final cid = ss.contentId;
-    if (cid == null) return;
-    final ar = isAr(context);
-    final kind = _s.mode == 'three'
-        ? (ar ? 'ثلاثة مستويات' : 'Three levels')
-        : _s.mode == 'custom'
-            ? levelLabel(_s.level, ar)
-            : (ar ? 'امتحان شامل' : 'Comprehensive');
-    final title = ar ? '$kind • ${_s.n} سؤال' : '$kind • ${_s.n} questions';
-    try {
-      await LocalDB.instance.saveResult(
-        cid,
-        'quiz',
-        title,
-        jsonEncode({
-          'settings': {'mode': _s.mode, 'level': _s.level, 'n': _s.n, 'hints': _s.hints},
-          'quizzes': ss.quizzes,
-        }),
-      );
-    } catch (_) {}
   }
 
   Widget _section(String title, Widget child) {
@@ -223,6 +253,7 @@ class _QuizHubScreenState extends State<QuizHubScreen> {
       ),
     ));
     if (score != null) _ss.scores[lvl] = score;
+    await persistQuiz(widget.settings);
     if (mounted) setState(() {});
   }
 

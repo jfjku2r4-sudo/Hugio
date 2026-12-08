@@ -66,7 +66,10 @@ class ContentEngine {
   static String errText(Object e, bool ar) {
     final s = e.toString();
     if (e is SocketException || s.contains('SocketException') || s.contains('ClientException')) {
-      return ar ? '⚠️ لا يوجد اتصال بالإنترنت.' : '⚠️ No internet connection.';
+      final d = s.length > 170 ? s.substring(0, 170) : s;
+      return ar
+          ? '⚠️ تعذّر الاتصال بالخادم. تأكد من الإنترنت ثم أعد المحاولة.\n($d)'
+          : '⚠️ Could not reach the server. Check your internet and retry.\n($d)';
     }
     if (e is TimeoutException) {
       return ar ? '⚠️ انتهت مهلة الاتصال. حاول مرة أخرى.' : '⚠️ Request timed out. Try again.';
@@ -397,6 +400,54 @@ class ContentEngine {
       hist.removeLast();
       rethrow;
     }
+  }
+
+  // ------------------------------------------------------------ مساعد حر + توليد درس
+
+  /// مساعد ذكاء اصطناعي عام (بدون ملف) بذاكرة للمحادثة
+  static Future<String> assistantReply(
+      AiCfg c, List<Map<String, String>> hist, String question) async {
+    hist.add({'role': 'user', 'text': question});
+    try {
+      var slice = hist.length > 24 ? hist.sublist(hist.length - 24) : List<Map<String, String>>.from(hist);
+      while (slice.isNotEmpty && slice.first['role'] != 'user') {
+        slice = slice.sublist(1);
+      }
+      final contents = <Map<String, dynamic>>[
+        for (final m in slice)
+          {
+            'role': m['role'],
+            'parts': [
+              {'text': m['text']}
+            ]
+          }
+      ];
+      const system = 'You are a friendly, smart study assistant for students. Answer any question clearly. '
+          'Reply in the language the user writes in. Write math in plain text/Unicode, no LaTeX. '
+          'Be accurate and concise, and explain step by step when helpful.';
+      final r = await _generate(
+          apiKey: c.apiKey, model: c.model, contents: contents, system: system, temperature: 0.6);
+      final text = r.text.isEmpty ? '...' : r.text;
+      hist.add({'role': 'model', 'text': text});
+      return text;
+    } catch (e) {
+      hist.removeLast();
+      rethrow;
+    }
+  }
+
+  /// يولّد شرحًا كاملًا لدرس من اسمه والصف الدراسي (ليُستخدم كمحتوى لكل الأدوات)
+  static Future<String> generateLesson(AiCfg c, String lesson, String grade, bool ar) {
+    final lang = ar ? 'Write in Arabic.' : 'Write in English.';
+    return ask(
+        c,
+        [
+          textPart('Write a complete, accurate, well-organized study lesson titled "$lesson" for a student in '
+              '"$grade". Follow the typical school curriculum for that grade. Include: definitions, key concepts, '
+              'laws/formulas, worked examples, and a short recap. Use clear headings. Plain text/Unicode only, no LaTeX. '
+              '$lang')
+        ],
+        temp: 0.4);
   }
 
   // ------------------------------------------------------------ الاختبارات

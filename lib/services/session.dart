@@ -9,10 +9,15 @@ class StudySession extends ChangeNotifier {
   StudySession._();
 
   String content = '';
-
-  /// رقم صف المحتوى المحفوظ في قاعدة البيانات (تُربط به النتائج المحفوظة)
-  int? contentId;
   List<Unit> units = [];
+
+  /// المحتوى المحفوظ في قاعدة البيانات الذي تُربط به النواتج
+  int? contentId;
+  String contentTitle = '';
+
+  /// صفوف النواتج الجارية (لتحديثها بدل إنشاء نسخة جديدة كل مرة)
+  int? quizOutputId;
+  int? chatOutputId;
 
   /// 'video' | 'page' | 'image'
   String unitKind = '';
@@ -44,11 +49,14 @@ class StudySession extends ChangeNotifier {
     source = src;
     files = List<FileItem>.from(newFiles);
     content = newUnits.map((u) => u.text).where((t) => t.isNotEmpty).join('\n\n').trim();
-    contentId = null;
     history = [];
     chat = [];
     quizzes = {};
     scores = {};
+    contentId = null;
+    contentTitle = '';
+    quizOutputId = null;
+    chatOutputId = null;
     notifyListeners();
   }
 
@@ -66,7 +74,6 @@ class StudySession extends ChangeNotifier {
   }
 
   void clear() {
-    contentId = null;
     content = '';
     units = [];
     unitKind = '';
@@ -76,7 +83,17 @@ class StudySession extends ChangeNotifier {
     chat = [];
     quizzes = {};
     scores = {};
+    contentId = null;
+    contentTitle = '';
+    quizOutputId = null;
+    chatOutputId = null;
     notifyListeners();
+  }
+
+  /// يربط المحتوى الحالي بصفّه المحفوظ
+  void bind(int? id, String title) {
+    contentId = id;
+    contentTitle = title;
   }
 
   /// يقرأ مفتاح API والموديل الحاليين من حساب المستخدم

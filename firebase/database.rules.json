@@ -7,32 +7,48 @@
         ".validate": "newData.hasChildren(['code', 'name']) && newData.child('code').val() == $code"
       }
     },
-    "avatars": {
-      "$code": {
-        ".read": true,
-        ".write": true,
-        ".validate": "newData.isString() && newData.val().length < 200000"
-      }
-    },
-    "verified": {
-      "$code": {
-        ".read": true,
-        ".write": false
-      }
-    },
-    "comments": {
-      ".read": true,
-      "$id": {
-        ".write": "!data.exists() && newData.exists()",
-        ".validate": "newData.hasChildren(['code', 'name', 'text', 'ts']) && newData.child('text').isString() && newData.child('text').val().length <= 400"
-      }
-    },
     "inbox": {
       "$code": {
         ".read": true,
         "$msg": {
           ".write": "!data.exists() || !newData.exists()",
           ".validate": "newData.hasChildren(['from', 'body', 'ts']) && newData.child('body').isString() && newData.child('body').val().length < 5000"
+        }
+      }
+    },
+    "avatars": {
+      "$code": {
+        ".read": true,
+        ".write": "$code.matches(/^[A-Z][A-Z]-[0-9]+$/)",
+        ".validate": "newData.isString() && newData.val().length < 40000"
+      }
+    },
+    "verified": {
+      ".read": true,
+      ".write": false
+    },
+    "comments": {
+      ".read": true,
+      "$id": {
+        ".write": "!data.exists() && newData.exists()",
+        ".validate": "newData.hasChildren(['name', 'code', 'text', 'ts']) && newData.child('text').isString() && newData.child('text').val().length > 0 && newData.child('text').val().length <= 600 && newData.child('name').isString() && newData.child('name').val().length <= 80"
+      }
+    },
+    "likes": {
+      ".read": true,
+      "$post": {
+        "$code": {
+          ".write": "$code.matches(/^[A-Z][A-Z]-[0-9]+$/)",
+          ".validate": "newData.val() == true"
+        }
+      }
+    },
+    "replies": {
+      ".read": true,
+      "$post": {
+        "$id": {
+          ".write": "!data.exists() && newData.exists()",
+          ".validate": "newData.hasChildren(['name', 'code', 'text', 'ts']) && newData.child('text').isString() && newData.child('text').val().length > 0 && newData.child('text').val().length <= 600 && newData.child('name').isString() && newData.child('name').val().length <= 80"
         }
       }
     }

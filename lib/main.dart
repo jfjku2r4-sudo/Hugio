@@ -34,7 +34,7 @@ AppPalette paletteById(String id) =>
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LocalDB.instance.init();
-  await NotificationService.configure();
+  await NotificationService.init();
   final user = await LocalDB.instance.getCurrentUser();
   String lang = 'ar';
   String theme = 'violet';

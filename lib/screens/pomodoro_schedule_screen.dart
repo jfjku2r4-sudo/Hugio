@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../l10n.dart';
 import '../services/ai_service.dart';
 import '../services/local_db.dart';
+import '../services/notification_service.dart';
 import '../services/session.dart';
 import '../widgets.dart';
 
@@ -42,10 +43,13 @@ class _PomodoroScheduleScreenState extends State<PomodoroScheduleScreen> {
   void _toggleTimer() {
     if (_isRunning) {
       _timer?.cancel();
+      NotificationService.cancelPomodoro();
       setState(() => _isRunning = false);
       return;
     }
     setState(() => _isRunning = true);
+    // إشعار حقيقي عند انتهاء الوقت حتى لو أغلقت الشاشة أو خرجت من التطبيق
+    NotificationService.schedulePomodoro(Duration(seconds: _secondsLeft), finishedWork: !_isBreak);
     _timer = Timer.periodic(const Duration(seconds: 1), (t) {
       if (_secondsLeft > 1) {
         setState(() => _secondsLeft--);
@@ -71,6 +75,7 @@ class _PomodoroScheduleScreenState extends State<PomodoroScheduleScreen> {
 
   void _resetTimer() {
     _timer?.cancel();
+    NotificationService.cancelPomodoro();
     setState(() {
       _isRunning = false;
       _isBreak = false;
@@ -80,6 +85,7 @@ class _PomodoroScheduleScreenState extends State<PomodoroScheduleScreen> {
 
   void _setDurations(int work, int brk) {
     _timer?.cancel();
+    NotificationService.cancelPomodoro();
     setState(() {
       _workMins = work;
       _breakMins = brk;
@@ -116,6 +122,7 @@ class _PomodoroScheduleScreenState extends State<PomodoroScheduleScreen> {
       }
       _subjectsCtrl.clear();
       await _loadSchedule();
+      NotificationService.rescheduleStudyReminders();
     } catch (e) {
       if (mounted) toast(context, ContentEngine.errText(e, ar));
     } finally {
@@ -252,6 +259,7 @@ class _PomodoroScheduleScreenState extends State<PomodoroScheduleScreen> {
                 onPressed: () async {
                   await LocalDB.instance.clearSchedule();
                   await _loadSchedule();
+                  NotificationService.rescheduleStudyReminders();
                 },
                 icon: const Icon(Icons.delete_sweep_outlined, color: Colors.red),
                 label: Text(tr(context, 'مسح الجدول', 'Clear all'), style: const TextStyle(color: Colors.red)),
@@ -274,6 +282,7 @@ class _PomodoroScheduleScreenState extends State<PomodoroScheduleScreen> {
                   onPressed: () async {
                     await LocalDB.instance.deleteScheduleItem(item['id'] as int);
                     await _loadSchedule();
+                    NotificationService.rescheduleStudyReminders();
                   },
                 ),
               ),

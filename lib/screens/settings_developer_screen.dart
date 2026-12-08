@@ -1,14 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:image_picker/image_picker.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../l10n.dart';
 import '../main.dart';
 import '../services/ai_service.dart';
-import '../services/avatar_utils.dart';
 import '../services/local_db.dart';
 import '../services/notification_service.dart';
 import '../services/session.dart';
@@ -19,10 +17,10 @@ import 'auth_screen.dart';
 const String kDeveloperName = 'محمد عبد الله';
 const String kDeveloperNameEn = 'Mohamed Abdullah';
 const String kWhatsApp = '01156595034';
-const String kWhatsAppIntl = '201156595034';
-const String kFacebookUrl = 'https://www.facebook.com/share/1EEp7TzfLT/';
-const String kInstagramUrl = 'https://www.instagram.com/mohammed2751794?knvt=MTAwdnV3OGdyc2plMA==';
-const String kWhatsAppUrl = 'https://wa.me/$kWhatsAppIntl';
+const String kWhatsAppLink = 'https://wa.me/201156595034';
+const String kFacebookLink = 'https://www.facebook.com/share/1EEp7TzfLT/';
+const String kInstagramLink = 'https://www.instagram.com/mohammed2751794';
+const String kDeveloperPhoto = 'assets/developer.jpg';
 
 class SettingsDeveloperScreen extends StatefulWidget {
   const SettingsDeveloperScreen({super.key});
@@ -37,25 +35,62 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
   String _selectedModel = 'gemini-2.5-flash';
   List<String> _models = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
   bool _checking = false;
-  bool _notif = true;
-  bool _uploading = false;
-  bool _verified = false;
+  bool _hasDevPhoto = false;
+  bool _nMsg = true;
+  bool _nStudy = true;
+  bool _nFocus = true;
 
   @override
   void initState() {
     super.initState();
     _load();
+    OnlineSyncService.refreshVerified();
+    OnlineSyncService.changes.addListener(_onSync);
+    _loadNotif();
+    rootBundle.load(kDeveloperPhoto).then((_) {
+      if (mounted) setState(() => _hasDevPhoto = true);
+    }).catchError((_) {});
+  }
+
+  Future<void> _loadNotif() async {
+    final m = await NotificationService.isEnabled(NotificationService.kMessages);
+    final st = await NotificationService.isEnabled(NotificationService.kStudy);
+    final f = await NotificationService.isEnabled(NotificationService.kFocus);
+    if (mounted) {
+      setState(() {
+        _nMsg = m;
+        _nStudy = st;
+        _nFocus = f;
+      });
+    }
+  }
+
+  Widget _notifSwitch(String key, String ar, String en, bool value, void Function(bool) set) {
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(tr(context, ar, en)),
+      value: value,
+      onChanged: (v) async {
+        setState(() => set(v));
+        await NotificationService.setEnabled(key, v);
+        if (v) await NotificationService.requestPermission();
+      },
+    );
+  }
+
+  void _onSync() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    OnlineSyncService.changes.removeListener(_onSync);
     _keyCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _load() async {
     final u = await LocalDB.instance.getCurrentUser();
-    final notifOn = await NotificationService.isEnabled();
     List<String> saved = [];
     try {
       final p = await SharedPreferences.getInstance();
@@ -64,48 +99,108 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
     if (!mounted) return;
     setState(() {
       _user = u;
-      _notif = notifOn;
       _keyCtrl.text = (u?['api_key'] ?? '').toString();
       _selectedModel = (u?['model'] ?? 'gemini-2.5-flash').toString();
       if (saved.isNotEmpty) _models = saved;
       if (!_models.contains(_selectedModel)) _models = [_selectedModel, ..._models];
     });
-    // حالة التوثيق (من verified/{رقمي} في Firebase)
-    final code = (u?['unique_code'] ?? '').toString();
-    if (code.isNotEmpty) {
-      final prof = await OnlineSyncService.profileWithAvatar(code, force: true);
-      if (mounted) setState(() => _verified = prof['verified'] == true);
+  }
+
+  Future<void> _changeCover() async {
+    final img = await ImagePicker().pickImage(source: ImageSource.gallery);
+    if (img != null) {
+      await LocalDB.instance.updateUserConfig(coverPath: img.path);
+      await _load();
+      // نرفع نسخة مصغّرة ليراها الأصدقاء
+      OnlineSyncService.syncMyAvatar();
     }
   }
 
-  /// تغيير صورتي: تُحفظ على الجهاز وتُرفع للسحابة فتظهر لكل أصدقائي
-  Future<void> _changePhoto() async {
-    final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
-    if (picked == null || !mounted) return;
-    setState(() => _uploading = true);
-    try {
-      final bytes = await compute(makeAvatarThumb, await File(picked.path).readAsBytes());
-      final dir = await getApplicationDocumentsDirectory();
-      final f = File('${dir.path}/avatar_${DateTime.now().millisecondsSinceEpoch}.jpg');
-      await f.writeAsBytes(bytes);
-      await LocalDB.instance.updateUserConfig(coverPath: f.path);
-      final code = (_user?['unique_code'] ?? '').toString();
-      final ok = await OnlineSyncService.uploadAvatar(code, base64Encode(bytes));
-      await _load();
-      if (mounted) {
-        toast(
-          context,
-          ok
-              ? tr(context, 'تم تحديث صورتك وستظهر لكل أصدقائك ✅', 'Photo updated — your friends will see it ✅')
-              : tr(context, 'تم حفظ الصورة على جهازك، لكن تعذر رفعها (تأكد من الإنترنت وأعد المحاولة)',
-                  'Saved locally, but upload failed (check your connection and retry)'),
-        );
-      }
-    } catch (e) {
-      if (mounted) toast(context, tr(context, 'تعذر تغيير الصورة', 'Could not change the photo'));
-    } finally {
-      if (mounted) setState(() => _uploading = false);
+  Future<void> _changePasswordDialog() async {
+    final oldCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final ar = isAr(context);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(ar ? 'تغيير كلمة المرور' : 'Change password'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: oldCtrl,
+              obscureText: true,
+              decoration: InputDecoration(labelText: ar ? 'كلمة المرور الحالية' : 'Current password'),
+            ),
+            TextField(
+              controller: newCtrl,
+              obscureText: true,
+              decoration: InputDecoration(labelText: ar ? 'كلمة المرور الجديدة' : 'New password'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(ar ? 'إلغاء' : 'Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(ar ? 'تغيير' : 'Change')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    if (newCtrl.text.trim().length < 4) {
+      toast(context, tr(context, 'كلمة المرور 4 أحرف على الأقل', 'At least 4 characters'));
+      return;
     }
+    final done = await LocalDB.instance.changePassword(oldCtrl.text.trim(), newCtrl.text.trim());
+    if (!mounted) return;
+    toast(context, done
+        ? tr(context, 'تم تغيير كلمة المرور ✅', 'Password changed ✅')
+        : tr(context, 'كلمة المرور الحالية غير صحيحة', 'Current password is wrong'));
+  }
+
+  Future<void> _securityDialog() async {
+    final ansCtrl = TextEditingController();
+    int qi = 0;
+    final ar = isAr(context);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          title: Text(ar ? 'سؤال الأمان' : 'Security question'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButton<int>(
+                isExpanded: true,
+                value: qi,
+                items: [
+                  for (var i = 0; i < kSecurityQuestions.length; i++)
+                    DropdownMenuItem<int>(
+                      value: i,
+                      child: Text(ar ? kSecurityQuestions[i][0] : kSecurityQuestions[i][1], overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (v) => setD(() => qi = v ?? 0),
+              ),
+              TextField(
+                controller: ansCtrl,
+                decoration: InputDecoration(labelText: ar ? 'الإجابة' : 'Answer'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(ar ? 'إلغاء' : 'Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(ar ? 'حفظ' : 'Save')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    if (ansCtrl.text.trim().length < 2) {
+      toast(context, tr(context, 'اكتب الإجابة', 'Enter an answer'));
+      return;
+    }
+    await LocalDB.instance.setSecurity(ar ? kSecurityQuestions[qi][0] : kSecurityQuestions[qi][1], ansCtrl.text);
+    if (mounted) toast(context, tr(context, 'تم حفظ سؤال الأمان ✅', 'Security question saved ✅'));
   }
 
   /// يتحقق من المفتاح ويجلب قائمة الموديلات المتاحة له
@@ -148,8 +243,6 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
   }
 
   Future<void> _logout() async {
-    await NotificationService.disable();
-    await OnlineSyncService.clearIdentity();
     OnlineSyncService.stop();
     StudySession.I.clear();
     await LocalDB.instance.logout();
@@ -157,39 +250,6 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const AuthScreen()),
       (_) => false,
-    );
-  }
-
-  Widget _assetAvatar(String asset, String title, double radius) {
-    final provider = AssetImage(asset);
-    return GestureDetector(
-      onTap: () => Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => ImageViewerScreen(image: provider, title: title)),
-      ),
-      child: CircleAvatar(radius: radius, backgroundImage: provider),
-    );
-  }
-
-  Widget _social(IconData icon, String label, Color color, VoidCallback onTap) {
-    return Expanded(
-      child: Material(
-        color: color,
-        borderRadius: BorderRadius.circular(16),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(16),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Column(
-              children: [
-                Icon(icon, color: Colors.white),
-                const SizedBox(height: 4),
-                Text(label, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 
@@ -211,69 +271,74 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // بطاقة حسابي (الضغط على الصورة يعرضها فقط، والتغيير من الزر)
-          Card(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Row(
-                children: [
-                  Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      UserAvatar(
-                        name: (_user?['name'] ?? '').toString(),
-                        filePath: cover,
-                        radius: 40,
+          // صورة الغلاف الشخصية: الضغط عليها يعرضها، وزر الكاميرا لتغييرها
+          Builder(builder: (context) {
+            final hasCover = cover.isNotEmpty && File(cover).existsSync();
+            final myCode = (_user?['unique_code'] ?? '').toString();
+            return Stack(
+              children: [
+                GestureDetector(
+                  onTap: hasCover
+                      ? () => showImageViewer(context, FileImage(File(cover)), title: (_user?['name'] ?? '').toString())
+                      : _changeCover,
+                  child: Container(
+                    height: 170,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(24),
+                      gradient: LinearGradient(colors: [cs.primary, cs.secondary]),
+                      image: hasCover ? DecorationImage(image: FileImage(File(cover)), fit: BoxFit.cover) : null,
+                    ),
+                    child: Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(24),
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Colors.transparent, Colors.black.withAlpha(150)],
+                        ),
                       ),
-                      PositionedDirectional(
-                        end: -6,
-                        bottom: -6,
-                        child: _uploading
-                            ? const SizedBox(
-                                width: 30, height: 30, child: CircularProgressIndicator(strokeWidth: 3))
-                            : Material(
-                                color: cs.primary,
-                                shape: const CircleBorder(),
-                                child: InkWell(
-                                  customBorder: const CircleBorder(),
-                                  onTap: _changePhoto,
-                                  child: const Padding(
-                                    padding: EdgeInsets.all(6),
-                                    child: Icon(Icons.photo_camera_rounded, color: Colors.white, size: 18),
-                                  ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  (_user?['name'] ?? '').toString(),
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold),
                                 ),
                               ),
+                              if (OnlineSyncService.isVerified(myCode)) ...[
+                                const SizedBox(width: 6),
+                                const VerifiedBadge(size: 20),
+                              ],
+                            ],
+                          ),
+                          Text(
+                            '${tr(context, 'رقمي الخاص', 'My number')}: $myCode',
+                            style: const TextStyle(color: Colors.white70),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        NameWithBadge(
-                          name: (_user?['name'] ?? '').toString(),
-                          verified: _verified,
-                          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-                        ),
-                        const SizedBox(height: 2),
-                        Text('${tr(context, 'رقمي الخاص', 'My number')}: ${_user?['unique_code'] ?? ''}',
-                            textDirection: TextDirection.ltr),
-                        const SizedBox(height: 2),
-                        Text(
-                          tr(context, 'صورتك تظهر لكل أصدقائك. اضغط 📷 لتغييرها.',
-                              'Your photo is visible to all friends. Tap 📷 to change it.'),
-                          style: const TextStyle(fontSize: 12, color: Colors.grey),
-                        ),
-                      ],
                     ),
                   ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
+                ),
+                PositionedDirectional(
+                  top: 10,
+                  end: 10,
+                  child: IconButton.filledTonal(
+                    tooltip: tr(context, 'تغيير الصورة', 'Change photo'),
+                    onPressed: _changeCover,
+                    icon: const Icon(Icons.photo_camera_rounded),
+                  ),
+                ),
+              ],
+            );
+          }),
+          const SizedBox(height: 12),
 
           // المظهر واللغة
           _card(Column(
@@ -314,20 +379,6 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
                 label: Text(ar ? 'Switch to English' : 'التبديل إلى العربية'),
               ),
             ],
-          )),
-          const SizedBox(height: 14),
-
-          // الإشعارات
-          _card(SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            secondary: const Icon(Icons.notifications_active_rounded),
-            title: Text(tr(context, '🔔 إشعارات الرسائل والتحديات', '🔔 Message & challenge notifications')),
-            subtitle: Text(tr(context, 'تصلك حتى والتطبيق مقفول', 'Delivered even when the app is closed')),
-            value: _notif,
-            onChanged: (v) async {
-              setState(() => _notif = v);
-              await NotificationService.setEnabled(v);
-            },
           )),
           const SizedBox(height: 14),
 
@@ -384,49 +435,103 @@ class _SettingsDeveloperScreenState extends State<SettingsDeveloperScreen> {
           )),
           const SizedBox(height: 14),
 
-          // صفحة المطوّر
-          Card(
-            color: cs.primaryContainer,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-            child: Padding(
-              padding: const EdgeInsets.all(18),
-              child: Column(
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      _assetAvatar('assets/developer.png', ar ? kDeveloperName : kDeveloperNameEn, 46),
-                      const SizedBox(width: 18),
-                      _assetAvatar('assets/app_logo.png', 'StudySpark', 46),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  NameWithBadge(
-                    name: ar ? kDeveloperName : kDeveloperNameEn,
-                    verified: true,
-                    style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(tr(context, 'مطوّر التطبيق • حساب موثّق', 'App developer • Verified account'),
-                      style: const TextStyle(fontSize: 13)),
-                  const SizedBox(height: 14),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      _social(Icons.facebook, 'Facebook', const Color(0xFF1877F2), () => openUrl(context, kFacebookUrl)),
-                      const SizedBox(width: 10),
-                      _social(Icons.camera_alt_rounded, 'Instagram', const Color(0xFFE1306C), () => openUrl(context, kInstagramUrl)),
-                      const SizedBox(width: 10),
-                      _social(Icons.chat_rounded, 'WhatsApp', const Color(0xFF25D366), () => openUrl(context, kWhatsAppUrl)),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Text(tr(context, 'جميع الحقوق محفوظة © 2026', 'All rights reserved © 2026'),
-                      style: const TextStyle(fontSize: 12)),
-                ],
+          // بيانات الإدارة والدعم
+          _card(Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(tr(context, '📌 بيانات الإدارة والدعم', '📌 Admin & support'),
+                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+              const Divider(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.person, color: Colors.deepPurple),
+                title: Text(tr(context, 'الاسم', 'Name')),
+                subtitle: Text(ar ? kDeveloperName : kDeveloperNameEn,
+                    style: const TextStyle(fontWeight: FontWeight.bold)),
               ),
-            ),
-          ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.chat, color: Colors.green),
+                title: Text(tr(context, 'واتساب التواصل', 'WhatsApp')),
+                subtitle: const Text(kWhatsApp,
+                    textDirection: TextDirection.ltr, style: TextStyle(fontWeight: FontWeight.bold)),
+                onTap: () => openLink(context, kWhatsAppLink),
+                trailing: IconButton(
+                  icon: const Icon(Icons.copy_rounded),
+                  onPressed: () => copyText(context, kWhatsApp),
+                ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.facebook, color: Color(0xFF1877F2)),
+                title: const Text('Facebook'),
+                subtitle: Text(tr(context, 'اضغط للانتقال إلى الصفحة', 'Tap to open')),
+                onTap: () => openLink(context, kFacebookLink),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.camera_alt_rounded, color: Color(0xFFE1306C)),
+                title: const Text('Instagram'),
+                subtitle: Text(tr(context, 'اضغط للانتقال إلى الحساب', 'Tap to open')),
+                onTap: () => openLink(context, kInstagramLink),
+              ),
+            ],
+          )),
+          const SizedBox(height: 14),
+
+          // الإشعارات
+          _card(Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(tr(context, '🔔 الإشعارات', '🔔 Notifications'),
+                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+              _notifSwitch(NotificationService.kMessages, 'رسائل وتحديات الأصدقاء', 'Friend messages & challenges',
+                  _nMsg, (v) => _nMsg = v),
+              _notifSwitch(NotificationService.kFocus, 'انتهاء جلسة التركيز (بومودورو)', 'Pomodoro session end',
+                  _nFocus, (v) => _nFocus = v),
+              _notifSwitch(NotificationService.kStudy, 'تذكير بمواعيد الجدول الدراسي', 'Study timetable reminders',
+                  _nStudy, (v) => _nStudy = v),
+              Text(
+                tr(context,
+                    'رسائل الأصدقاء تصلك كإشعار ما دام التطبيق مفتوحًا أو في الخلفية. أما التذكيرات والبومودورو فتعمل حتى والتطبيق مغلق.',
+                    'Friend messages notify you while the app is open or in the background. Reminders and Pomodoro work even when the app is closed.'),
+                style: const TextStyle(color: Colors.grey, fontSize: 12),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  await NotificationService.requestPermission();
+                  await NotificationService.showTest();
+                },
+                icon: const Icon(Icons.notifications_active_outlined),
+                label: Text(tr(context, 'اختبار الإشعارات', 'Test notification')),
+              ),
+            ],
+          )),
+          const SizedBox(height: 14),
+
+          // الأمان
+          _card(Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(tr(context, '🔒 الأمان', '🔒 Security'),
+                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _changePasswordDialog,
+                icon: const Icon(Icons.password_rounded),
+                label: Text(tr(context, 'تغيير كلمة المرور', 'Change password')),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _securityDialog,
+                icon: const Icon(Icons.shield_outlined),
+                label: Text(tr(context, 'تعيين / تغيير سؤال الأمان', 'Set / change security question')),
+              ),
+            ],
+          )),
+          const SizedBox(height: 14),
+
           const SizedBox(height: 16),
           OutlinedButton.icon(
             onPressed: _logout,

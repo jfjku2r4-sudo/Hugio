@@ -1,17 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:image/image.dart' as img;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'local_db.dart';
-
-/// رسالة جديدة وصلت (تُستخدم لعرض إشعار)
-class IncomingNote {
-  final int id;
-  final String fromName;
-  final String body;
-  const IncomingNote(this.id, this.fromName, this.body);
-}
+import 'notification_service.dart';
 
 /// خدمة الشات والتحديات الأونلاين بين الأصدقاء (Firebase Realtime Database عبر REST).
 ///
@@ -21,10 +16,10 @@ class IncomingNote {
 ///
 /// هيكل البيانات في السحابة:
 ///   users/{CODE}          -> {code, name}
-///   avatars/{CODE}        -> صورة المستخدم (base64 مصغّرة) تظهر لكل أصدقائه
-///   verified/{CODE}       -> true  (التوثيق: يضيفه المطوّر يدويًا من لوحة Firebase)
-///   comments/{pushId}     -> {code, name, text, ts}  (تظهر لكل المستخدمين)
 ///   inbox/{CODE}/{pushId} -> {from, body, type, payload, ts, ...}
+///   avatars/{CODE}        -> نص base64 لصورة مصغّرة (JPEG)
+///   verified/{CODE}       -> true  (يضيفها المطور يدويًا من لوحة Firebase فقط)
+///   comments/{pushId}     -> {name, code, text, ts}
 /// المرسل يضيف الرسالة في صندوق وارد المستلم، والمستلم يسحبها كل ثوانٍ قليلة،
 /// يحفظها على جهازه، ثم يحذفها من السحابة.
 class OnlineSyncService {
@@ -48,33 +43,15 @@ class OnlineSyncService {
   static final ValueNotifier<int> changes = ValueNotifier<int>(0);
 
   static Timer? _timer;
+  static bool _avatarSent = false;
+
+  /// هل التطبيق ظاهر أمام المستخدم الآن؟ (لو لا، نعرض إشعارًا بالرسائل الجديدة)
+  static bool appForeground = true;
+  static final List<Map<String, String>> _fresh = [];
+  static Set<String> _verified = {};
+  static DateTime? _verifiedAt;
   static bool _polling = false;
   static String? _myCode;
-
-  /// يُستدعى بالرسائل الجديدة (تستخدمه خدمة الخلفية لإظهار إشعارات)
-  static Future<void> Function(List<IncomingNote> notes)? onIncoming;
-
-  /// لخدمة الخلفية: تحديد المستخدم بدون تشغيل المؤقت
-  static void attach(String code) {
-    _myCode = code;
-  }
-
-  /// يحفظ هوية المستخدم لتقرأها خدمة الإشعارات في الخلفية
-  static Future<void> rememberIdentity(String code, String name) async {
-    try {
-      final p = await SharedPreferences.getInstance();
-      await p.setString('my_code', code);
-      await p.setString('my_name', name);
-    } catch (_) {}
-  }
-
-  static Future<void> clearIdentity() async {
-    try {
-      final p = await SharedPreferences.getInstance();
-      await p.remove('my_code');
-      await p.remove('my_name');
-    } catch (_) {}
-  }
 
   static Uri _uri(String path) => Uri.parse('$cloudBaseUrl/$path.json');
 
@@ -154,8 +131,12 @@ class OnlineSyncService {
     if (_myCode == myCode && _timer != null) return;
     stop();
     _myCode = myCode;
-    rememberIdentity(myCode, myName);
     registerOnlineProfile(uniqueCode: myCode, name: myName);
+    refreshVerified();
+    if (!_avatarSent) {
+      _avatarSent = true;
+      syncMyAvatar();
+    }
     pollOnce();
     _timer = Timer.periodic(_pollEvery, (_) => pollOnce());
   }
@@ -178,17 +159,12 @@ class OnlineSyncService {
       if (decoded is! Map) return;
 
       var changed = false;
-      final notes = <IncomingNote>[];
       for (final entry in decoded.entries) {
         final key = entry.key.toString();
         final msg = entry.value;
         try {
           if (msg is Map) {
-            final note = await _storeIncoming(key, msg);
-            if (note != null) {
-              changed = true;
-              notes.add(note);
-            }
+            changed = await _storeIncoming(key, msg) || changed;
           }
           // نحذف الرسالة من السحابة بعد حفظها (أو إذا كانت تالفة)
           await http.delete(_uri('inbox/$me/$key')).timeout(_timeout);
@@ -198,11 +174,7 @@ class OnlineSyncService {
         }
       }
       if (changed) changes.value++;
-      if (notes.isNotEmpty && onIncoming != null) {
-        try {
-          await onIncoming!(notes);
-        } catch (_) {}
-      }
+      await _flushNotifications();
     } catch (_) {
       // مفيش إنترنت أو السيرفر مش متاح — نحاول لاحقاً
     } finally {
@@ -210,9 +182,59 @@ class OnlineSyncService {
     }
   }
 
-  static Future<IncomingNote?> _storeIncoming(String key, Map msg) async {
+  /// يعرض إشعارات الرسائل الجديدة (فقط لو التطبيق ليس ظاهرًا)
+  static Future<void> _flushNotifications() async {
+    if (_fresh.isEmpty) return;
+    final items = List<Map<String, String>>.from(_fresh);
+    _fresh.clear();
+    if (appForeground) return;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final ar = (sp.getString('lang') ?? 'ar') == 'ar';
+      // نجمع الرسائل حسب المرسل: إشعار واحد لكل صديق
+      final byFrom = <String, List<Map<String, String>>>{};
+      for (final m in items) {
+        byFrom.putIfAbsent(m['from']!, () => []).add(m);
+      }
+      var n = 0;
+      for (final e in byFrom.entries) {
+        final last = e.value.last;
+        final name = last['name']!;
+        final count = e.value.length;
+        String title;
+        String body;
+        if (last['type'] == 'challenge') {
+          title = ar ? '⚔️ تحدي جديد من $name' : '⚔️ New challenge from $name';
+          body = ar ? 'افتح التطبيق وابدأ التحدي' : 'Open the app and play';
+        } else if (last['type'] == 'challenge_result') {
+          title = ar ? '🏁 $name أنهى التحدي' : '🏁 $name finished the challenge';
+          body = last['body']!;
+        } else {
+          title = name;
+          body = count > 1 ? (ar ? '$count رسائل جديدة' : '$count new messages') : last['body']!;
+        }
+        await NotificationService.showMessage(title: title, body: body, id: 500 + (n++ % 50));
+      }
+    } catch (_) {}
+  }
+
+  /// يُستدعى من العمل الخلفي (التطبيق مغلق): يسحب الرسائل ويعرض إشعارًا بها
+  static Future<void> backgroundPoll() async {
+    if (!isConfigured) return;
+    final u = await LocalDB.instance.getCurrentUser();
+    if (u == null) return;
+    appForeground = false;
+    _myCode = (u['unique_code'] ?? '').toString();
+    try {
+      await pollOnce();
+    } finally {
+      _myCode = null;
+    }
+  }
+
+  static Future<bool> _storeIncoming(String key, Map msg) async {
     final from = (msg['from'] ?? '').toString().toUpperCase();
-    if (!codePattern.hasMatch(from)) return null;
+    if (!codePattern.hasMatch(from)) return false;
 
     // مرسل جديد غير موجود في قائمة الأصدقاء: نضيفه تلقائياً باسمه من السحابة
     if (await LocalDB.instance.getFriendByCode(from) == null) {
@@ -227,10 +249,8 @@ class OnlineSyncService {
 
     final type = (msg['type'] ?? 'text').toString();
     final payload = (msg['payload'] ?? '').toString();
-    final friend = await LocalDB.instance.getFriendByCode(from);
-    final fromName = (friend?['friend_name'] ?? from).toString();
 
-    await LocalDB.instance.receiveRemoteMessage(
+    final inserted = await LocalDB.instance.receiveRemoteMessage(
       remoteId: key,
       fromCode: from,
       body: (msg['body'] ?? '').toString(),
@@ -238,6 +258,16 @@ class OnlineSyncService {
       challengePayload: payload,
       createdAt: (msg['ts'] ?? '').toString().isEmpty ? null : msg['ts'].toString(),
     );
+
+    if (inserted) {
+      final f = await LocalDB.instance.getFriendByCode(from);
+      _fresh.add({
+        'from': from,
+        'name': (f?['friend_name'] ?? from).toString(),
+        'type': type,
+        'body': (msg['body'] ?? '').toString(),
+      });
+    }
 
     final challengeCode = (msg['challenge_code'] ?? '').toString();
     if (type == 'challenge' && challengeCode.isNotEmpty && payload.isNotEmpty) {
@@ -255,84 +285,116 @@ class OnlineSyncService {
       final score = int.tryParse(payload) ?? 0;
       await LocalDB.instance.updateChallenge(challengeCode, opponentScore: score, status: 'done');
     }
-    return IncomingNote(
-      key.hashCode & 0x7fffffff,
-      fromName,
-      (msg['body'] ?? '').toString(),
-    );
+    return true;
   }
 
-  // ---------------------------------------------------------------- الصور والتوثيق
+  // ---------------------------------------------------------------- الصور
 
-  static final Map<String, Map<String, dynamic>> _profileCache = {};
-  static final Map<String, DateTime> _profileTime = {};
-
-  /// يرفع صورة المستخدم (base64) لتظهر لكل أصدقائه. يرجع false عند الفشل.
-  static Future<bool> uploadAvatar(String code, String base64Jpeg) async {
-    if (!isConfigured) return false;
+  /// يحوّل صورة إلى مصغّرة JPEG (حوالي 200px) بصيغة base64 — تعمل في isolate
+  static String? _thumbSync(String path) {
     try {
-      final res = await http
-          .put(_uri('avatars/${code.toUpperCase()}'), body: jsonEncode(base64Jpeg))
-          .timeout(const Duration(seconds: 30));
-      _profileCache.remove(code.toUpperCase());
-      return res.statusCode == 200;
+      final bytes = File(path).readAsBytesSync();
+      var im = img.decodeImage(bytes);
+      if (im == null) return null;
+      im = img.bakeOrientation(im);
+      final side = im.width < im.height ? im.width : im.height;
+      im = img.copyCrop(im, x: (im.width - side) ~/ 2, y: (im.height - side) ~/ 2, width: side, height: side);
+      im = img.copyResize(im, width: 200, height: 200);
+      return base64Encode(img.encodeJpg(im, quality: 70));
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
-  /// صورة المستخدم وحالة توثيقه (مع تخزين مؤقت 3 دقائق). لا ترمي أخطاء.
-  static Future<Map<String, dynamic>> profileWithAvatar(String code, {bool force = false}) async {
-    final c = code.trim().toUpperCase();
-    final t = _profileTime[c];
-    if (!force && t != null && DateTime.now().difference(t).inMinutes < 3 && _profileCache[c] != null) {
-      return _profileCache[c]!;
-    }
-    final out = <String, dynamic>{'avatar': null, 'verified': false};
-    if (!isConfigured) return out;
+  /// يرفع صورتي المصغّرة ليراها أصدقائي (يُستدعى عند تغيير الصورة وعند بدء التطبيق)
+  static Future<void> syncMyAvatar() async {
+    if (!isConfigured) return;
     try {
-      final r = await Future.wait([
-        http.get(_uri('avatars/$c')).timeout(_timeout),
-        http.get(_uri('verified/$c')).timeout(_timeout),
-      ]);
-      if (r[0].statusCode == 200 && r[0].body != 'null') {
-        final d = jsonDecode(r[0].body);
-        if (d is String && d.isNotEmpty) out['avatar'] = d;
-      }
-      if (r[1].statusCode == 200 && r[1].body.trim() == 'true') out['verified'] = true;
-      _profileCache[c] = out;
-      _profileTime[c] = DateTime.now();
+      final u = await LocalDB.instance.getCurrentUser();
+      if (u == null) return;
+      final code = (u['unique_code'] ?? '').toString();
+      final path = (u['cover_path'] ?? '').toString();
+      if (path.isEmpty || !File(path).existsSync()) return;
+      final b64 = await compute(_thumbSync, path);
+      if (b64 == null) return;
+      await http.put(_uri('avatars/$code'), body: jsonEncode(b64)).timeout(_timeout);
     } catch (_) {}
-    return out;
   }
 
-  // ---------------------------------------------------------------- التعليقات
+  /// يجلب صورة صديق (base64) أو null
+  static Future<String?> fetchAvatar(String code) async {
+    if (!isConfigured) return null;
+    try {
+      final res = await http.get(_uri('avatars/${code.trim().toUpperCase()}')).timeout(_timeout);
+      if (res.statusCode != 200 || res.body == 'null') return null;
+      final v = jsonDecode(res.body);
+      return v is String && v.isNotEmpty ? v : null;
+    } catch (_) {
+      return null;
+    }
+  }
 
-  /// آخر 100 تعليق (الأقدم أولاً)
-  static Future<List<Map<String, dynamic>>> fetchComments() async {
-    final uri = _uri('comments').replace(queryParameters: {
-      'orderBy': '"\$key"',
-      'limitToLast': '100',
-    });
+  /// يحدّث صور الأصدقاء المخزّنة محليًا (مرة كل 30 دقيقة لكل صديق)
+  static Future<bool> refreshFriendAvatars() async {
+    if (!isConfigured) return false;
+    var changed = false;
+    final friends = await LocalDB.instance.getFriends();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (final f in friends) {
+      final checked = (f['avatar_checked'] ?? 0) as int;
+      if (now - checked < 30 * 60 * 1000) continue;
+      final code = f['friend_code'].toString();
+      final b64 = await fetchAvatar(code);
+      if (b64 != (f['avatar'] ?? '').toString() && !(b64 == null && (f['avatar'] ?? '').toString().isEmpty)) {
+        changed = true;
+      }
+      await LocalDB.instance.setFriendAvatar(code, b64);
+    }
+    return changed;
+  }
+
+  // ---------------------------------------------------------------- التوثيق
+
+  /// أرقام الحسابات الموثّقة (توثيقها يدويًا من لوحة Firebase تحت verified/)
+  static Set<String> get verified => _verified;
+  static bool isVerified(String code) => _verified.contains(code.trim().toUpperCase());
+
+  static Future<void> refreshVerified({bool force = false}) async {
+    if (!isConfigured) return;
+    final at = _verifiedAt;
+    if (!force && at != null && DateTime.now().difference(at).inMinutes < 10) return;
+    try {
+      final res = await http.get(_uri('verified')).timeout(_timeout);
+      if (res.statusCode != 200) return;
+      _verifiedAt = DateTime.now();
+      if (res.body == 'null') {
+        _verified = {};
+      } else {
+        final d = jsonDecode(res.body);
+        if (d is Map) _verified = d.keys.map((e) => e.toString().toUpperCase()).toSet();
+      }
+      changes.value++;
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------- التعليقات العامة
+
+  /// آخر التعليقات (الأحدث أولاً). يرمي Exception عند مشكلة اتصال.
+  static Future<List<Map<String, dynamic>>> fetchComments({int limit = 60}) async {
+    if (!isConfigured) return [];
+    final uri = Uri.parse('$cloudBaseUrl/comments.json?orderBy=%22%24key%22&limitToLast=$limit');
     final res = await http.get(uri).timeout(_timeout);
-    if (res.statusCode != 200) throw Exception('comments ${res.statusCode}');
+    if (res.statusCode != 200) {
+      throw Exception('تعذر تحميل التعليقات (${res.statusCode})');
+    }
     if (res.body == 'null') return [];
     final d = jsonDecode(res.body);
     if (d is! Map) return [];
     final list = <Map<String, dynamic>>[];
-    for (final e in d.entries) {
-      final v = e.value;
-      if (v is Map && v['text'] != null) {
-        list.add({
-          'id': e.key.toString(),
-          'code': (v['code'] ?? '').toString(),
-          'name': (v['name'] ?? '').toString(),
-          'text': v['text'].toString(),
-          'ts': (v['ts'] ?? '').toString(),
-        });
-      }
-    }
-    list.sort((a, b) => a['ts'].toString().compareTo(b['ts'].toString()));
+    d.forEach((k, v) {
+      if (v is Map) list.add({...Map<String, dynamic>.from(v), 'id': k.toString()});
+    });
+    list.sort((a, b) => (b['id'] as String).compareTo(a['id'] as String));
     return list;
   }
 
@@ -353,6 +415,86 @@ class OnlineSyncService {
           }),
         )
         .timeout(_timeout);
-    if (res.statusCode != 200) throw Exception('comment ${res.statusCode}');
+    if (res.statusCode != 200) {
+      throw Exception('فشل إرسال التعليق (${res.statusCode})');
+    }
+  }
+
+  // ---------------------------------------------------------------- المنشورات (posts = comments) والإعجابات والردود
+  // comments/{postId}        -> {name, code, text, ts}
+  // likes/{postId}/{CODE}    -> true
+  // replies/{postId}/{pushId}-> {name, code, text, ts}
+
+  static String _now() => DateTime.now().toUtc().toIso8601String();
+
+  /// عدد الإعجابات ومن أعجب بكل منشور
+  static Future<Map<String, Set<String>>> fetchLikes() async {
+    if (!isConfigured) return {};
+    final res = await http.get(_uri('likes')).timeout(_timeout);
+    if (res.statusCode != 200) throw Exception('likes ${res.statusCode}');
+    final out = <String, Set<String>>{};
+    if (res.body == 'null') return out;
+    final d = jsonDecode(res.body);
+    if (d is Map) {
+      d.forEach((post, v) {
+        if (v is Map) out[post.toString()] = v.keys.map((e) => e.toString()).toSet();
+      });
+    }
+    return out;
+  }
+
+  static Future<void> setLike(String postId, String code, bool on) async {
+    if (!isConfigured) throw Exception('offline');
+    final uri = _uri('likes/$postId/$code');
+    final res = on
+        ? await http.put(uri, body: 'true').timeout(_timeout)
+        : await http.delete(uri).timeout(_timeout);
+    if (res.statusCode != 200) throw Exception('like ${res.statusCode}');
+  }
+
+  /// ردود منشور واحد (الأقدم أولاً)
+  static Future<List<Map<String, dynamic>>> fetchReplies(String postId) async {
+    if (!isConfigured) return [];
+    final res = await http.get(_uri('replies/$postId')).timeout(_timeout);
+    if (res.statusCode != 200) throw Exception('replies ${res.statusCode}');
+    if (res.body == 'null') return [];
+    final d = jsonDecode(res.body);
+    final list = <Map<String, dynamic>>[];
+    if (d is Map) {
+      d.forEach((k, v) {
+        if (v is Map) list.add({...Map<String, dynamic>.from(v), 'id': k.toString()});
+      });
+    }
+    list.sort((a, b) => (a['id'] as String).compareTo(b['id'] as String));
+    return list;
+  }
+
+  /// عدد الردود لكل منشور (عبر shallow حتى لا نحمّل النصوص)
+  static Future<Map<String, int>> fetchReplyCounts() async {
+    if (!isConfigured) return {};
+    final res = await http.get(_uri('replies').replace(queryParameters: {'shallow': 'true'})).timeout(_timeout);
+    if (res.statusCode != 200 || res.body == 'null') return {};
+    final d = jsonDecode(res.body);
+    final out = <String, int>{};
+    if (d is Map) {
+      for (final k in d.keys) {
+        out[k.toString()] = 1; // يوجد ردود (العدد الدقيق يظهر داخل المنشور)
+      }
+    }
+    return out;
+  }
+
+  static Future<void> postReply({
+    required String postId,
+    required String code,
+    required String name,
+    required String text,
+  }) async {
+    if (!isConfigured) throw Exception('offline');
+    final res = await http
+        .post(_uri('replies/$postId'),
+            body: jsonEncode({'code': code, 'name': name, 'text': text, 'ts': _now()}))
+        .timeout(_timeout);
+    if (res.statusCode != 200) throw Exception('reply ${res.statusCode}');
   }
 }

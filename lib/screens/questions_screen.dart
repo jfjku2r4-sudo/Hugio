@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import '../l10n.dart';
-import '../saved_results.dart';
 import '../services/ai_service.dart';
 import '../services/session.dart';
 import '../services/text_utils.dart';
 import '../widgets.dart';
+import 'tool_hub_screen.dart';
 
 /// استخراج الأسئلة من صور الامتحانات، اختيار بعضها، وتجهيز برومبتات (صورة امتحان / PDF / أسئلة وإجابات)
 class QuestionsScreen extends StatefulWidget {
@@ -114,17 +114,16 @@ class _QuestionsScreenState extends State<QuestionsScreen> {
           'correct any letter, number (keep the same digit script) or symbol.\n\n${lines.join('\n')}';
       title = tr(context, 'الأسئلة مع الإجابات والشرح', 'Questions with answers');
     }
-    final blocks = [for (final c in chunks(prompt)) ResultBlock('', c)];
-    final hint = kind == 'exam' && lines.length > 8
-        ? tr(context, '⚠️ عدد الأسئلة كبير وقد يصغر الخط داخل الصفحة.', '⚠️ Many questions: the font may get small.')
-        : null;
-    saveBlocksResult(_ss.contentId, 'questions', title, blocks, file: 'questions_prompt.txt', hint: hint);
+    final outBlocks = [for (final c in chunks(prompt)) ResultBlock('', c)];
+    saveTextOutput('questions', title, outBlocks);
     Navigator.of(context).push(MaterialPageRoute(
       builder: (_) => ResultScreen(
         title: title,
-        blocks: blocks,
+        blocks: outBlocks,
         fileName: 'questions_prompt.txt',
-        hint: hint,
+        hint: kind == 'exam' && lines.length > 8
+            ? tr(context, '⚠️ عدد الأسئلة كبير وقد يصغر الخط داخل الصفحة.', '⚠️ Many questions: the font may get small.')
+            : null,
       ),
     ));
   }
@@ -165,7 +164,7 @@ class _QuestionsScreenState extends State<QuestionsScreen> {
             padding: const EdgeInsets.all(12),
             children: [
               Text(
-                tr(context, '🖼️ صورة ${_page + 1}/$n — اختر الأسئلة (برقمها في الصورة)', '🖼️ Image ${_page + 1}/$n — pick the questions'),
+                tr(context, '🖼️ صورة ${_page + 1}/$n — اضغط على كل سؤال لتحديده أو إلغائه', '🖼️ Image ${_page + 1}/$n — pick the questions'),
                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
               ),
               if (_page < _warn.length && _warn[_page].isNotEmpty)
@@ -192,20 +191,44 @@ class _QuestionsScreenState extends State<QuestionsScreen> {
                 ),
               for (var j = 0; j < items.length; j++)
                 Card(
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                  child: CheckboxListTile(
-                    value: sel.contains(j),
-                    onChanged: (v) => setState(() {
-                      if (v == true) {
-                        sel.add(j);
-                      } else {
-                        sel.remove(j);
-                      }
-                    }),
-                    title: Text(
-                      '${qLabel(items[j], j)}) ${stripNum(items[j].q)}',
-                      maxLines: 4,
-                      overflow: TextOverflow.ellipsis,
+                  color: sel.contains(j) ? cs.primaryContainer : null,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    side: BorderSide(color: sel.contains(j) ? cs.primary : Colors.transparent, width: 1.5),
+                  ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: () => setState(() => sel.contains(j) ? sel.remove(j) : sel.add(j)),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                decoration: BoxDecoration(color: cs.primary, borderRadius: BorderRadius.circular(20)),
+                                child: Text(tr(context, 'سؤال ${qLabel(items[j], j)}', 'Question ${qLabel(items[j], j)}'),
+                                    style: TextStyle(color: cs.onPrimary, fontWeight: FontWeight.bold)),
+                              ),
+                              const Spacer(),
+                              Icon(sel.contains(j) ? Icons.check_circle_rounded : Icons.radio_button_unchecked,
+                                  color: sel.contains(j) ? cs.primary : Colors.grey),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Text(formatOptions(stripNum(items[j].q)), style: const TextStyle(height: 1.6, fontSize: 15)),
+                          if (items[j].a.trim().isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Text('✅ ${items[j].a}', style: const TextStyle(fontWeight: FontWeight.w600)),
+                          ],
+                          if (items[j].e.trim().isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text('💡 ${items[j].e}', style: const TextStyle(color: Colors.grey)),
+                          ],
+                        ],
+                      ),
                     ),
                   ),
                 ),

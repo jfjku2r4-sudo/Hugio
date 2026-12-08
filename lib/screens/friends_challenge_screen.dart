@@ -3,7 +3,6 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../chat_themes.dart';
 import '../l10n.dart';
 import '../services/ai_service.dart';
 import '../services/local_db.dart';
@@ -25,7 +24,6 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
   List<Map<String, dynamic>> _challenges = [];
   final _codeCtrl = TextEditingController();
   final _nameCtrl = TextEditingController();
-  final Map<String, Map<String, dynamic>> _profiles = {};
   bool _busy = false;
 
   @override
@@ -33,6 +31,10 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
     super.initState();
     _refresh();
     OnlineSyncService.changes.addListener(_refresh);
+    OnlineSyncService.refreshVerified();
+    OnlineSyncService.refreshFriendAvatars().then((changed) {
+      if (changed) _refresh();
+    });
   }
 
   @override
@@ -53,22 +55,27 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
       _friends = f;
       _challenges = c;
     });
-    _loadProfiles();
-  }
-
-  /// صور وتوثيق الأصدقاء من السحابة
-  Future<void> _loadProfiles() async {
-    var changed = false;
-    for (final f in _friends) {
-      final code = f['friend_code'].toString();
-      if (_profiles.containsKey(code)) continue;
-      _profiles[code] = await OnlineSyncService.profileWithAvatar(code);
-      changed = true;
-    }
-    if (changed && mounted) setState(() {});
   }
 
   String get _myCode => (_me?['unique_code'] ?? '').toString();
+
+  Future<void> _confirmDeleteFriend(Map<String, dynamic> f) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(tr(ctx, 'حذف الصديق؟', 'Remove friend?')),
+        content: Text(tr(ctx, 'سيتم حذف المحادثة من هاتفك فقط.', 'The chat will be deleted from your phone only.')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr(ctx, 'إلغاء', 'Cancel'))),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr(ctx, 'حذف', 'Delete'))),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await LocalDB.instance.deleteFriend(f['friend_code'].toString());
+      await _refresh();
+    }
+  }
 
   Future<void> _addFriend() async {
     final code = _codeCtrl.text.trim().toUpperCase();
@@ -108,6 +115,39 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
     await _refresh();
   }
 
+  /// يسأل عن عدد أسئلة التحدي
+  Future<int?> _askCount({required int max, required int initial}) async {
+    if (max <= 1) return 1;
+    var n = initial.clamp(1, max).toDouble();
+    return showDialog<int>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          title: Text(tr(ctx, 'عدد أسئلة التحدي', 'Number of questions')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('${n.round()}', style: const TextStyle(fontSize: 34, fontWeight: FontWeight.bold)),
+              Slider(
+                value: n,
+                min: 1,
+                max: max.toDouble(),
+                divisions: max - 1,
+                label: '${n.round()}',
+                onChanged: (v) => setD(() => n = v),
+              ),
+              Text(tr(ctx, 'من 1 إلى $max', 'From 1 to $max'), style: const TextStyle(color: Colors.grey)),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr(ctx, 'إلغاء', 'Cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(ctx, n.round()), child: Text(tr(ctx, 'متابعة', 'Continue'))),
+          ],
+        ),
+      ),
+    );
+  }
+
   /// يختار أسئلة التحدي: آخر اختبار تم إنشاؤه، أو إنشاء أسئلة جديدة من المحتوى الحالي
   Future<List<Map<String, dynamic>>?> _pickChallengeQuestions() async {
     final ss = StudySession.I;
@@ -127,14 +167,13 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
             ListTile(
               enabled: hasQuiz,
               leading: const Icon(Icons.history_edu_rounded),
-              title: Text(tr(ctx, 'آخر اختبار أنشأته', 'The last quiz I created')),
+              title: Text(tr(ctx, 'من آخر اختبار أنشأته', 'From the last quiz I created')),
               onTap: hasQuiz ? () => Navigator.pop(ctx, 'quiz') : null,
             ),
             ListTile(
               enabled: hasContent,
               leading: const Icon(Icons.auto_awesome_rounded),
               title: Text(tr(ctx, 'أسئلة جديدة من المحتوى الحالي', 'New questions from current content')),
-              subtitle: Text(tr(ctx, 'تختار عدد الأسئلة (1 – 30)', 'You choose the number (1–30)')),
               onTap: hasContent ? () => Navigator.pop(ctx, 'new') : null,
             ),
           ],
@@ -144,11 +183,13 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
     if (choice == null || !mounted) return null;
     if (choice == 'quiz') {
       final all = ss.quizzes.values.expand((x) => x).toList();
-      final n = await _askCount(all.length > 30 ? 30 : all.length);
-      if (n == null || !mounted) return null;
-      return all.take(n).toList();
+      final maxN = all.length > 30 ? 30 : all.length;
+      final n = await _askCount(max: maxN, initial: maxN < 5 ? maxN : 5);
+      if (n == null) return null;
+      final pool = List<Map<String, dynamic>>.from(all)..shuffle();
+      return pool.take(n).toList();
     }
-    final n = await _askCount(30);
+    final n = await _askCount(max: 30, initial: 5);
     if (n == null || !mounted) return null;
     final cfg = await StudySession.cfg();
     if (!mounted) return null;
@@ -157,39 +198,6 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
       return null;
     }
     return ContentEngine.genQuiz(cfg, ss.content, 'medium', n, ss.history);
-  }
-
-  /// يسأل عن عدد أسئلة التحدي (من 1 إلى [max])
-  Future<int?> _askCount(int max) async {
-    if (max < 1) return null;
-    var n = max < 5 ? max : 5;
-    return showDialog<int>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setD) => AlertDialog(
-          title: Text(tr(ctx, 'عدد أسئلة التحدي', 'Number of challenge questions')),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text('$n', style: const TextStyle(fontSize: 34, fontWeight: FontWeight.bold)),
-              if (max > 1)
-                Slider(
-                  value: n.toDouble(),
-                  min: 1,
-                  max: max.toDouble(),
-                  divisions: max > 1 ? max - 1 : null,
-                  label: '$n',
-                  onChanged: (v) => setD(() => n = v.round()),
-                ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr(ctx, 'إلغاء', 'Cancel'))),
-            FilledButton(onPressed: () => Navigator.pop(ctx, n), child: Text(tr(ctx, 'إرسال التحدي', 'Send challenge'))),
-          ],
-        ),
-      ),
-    );
   }
 
   Future<void> _createChallenge(String friendCode) async {
@@ -355,14 +363,16 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
           for (final f in _friends)
             Card(
               child: ListTile(
+                onLongPress: () => _confirmDeleteFriend(f),
                 leading: UserAvatar(
                   name: f['friend_name'].toString(),
-                  b64: _profiles[f['friend_code'].toString()]?['avatar']?.toString(),
+                  b64: (f['avatar'] ?? '').toString(),
+                  verified: OnlineSyncService.isVerified(f['friend_code'].toString()),
                 ),
                 title: NameWithBadge(
                   name: f['friend_name'].toString(),
-                  verified: _profiles[f['friend_code'].toString()]?['verified'] == true,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
+                  verified: OnlineSyncService.isVerified(f['friend_code'].toString()),
+                  style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
                 subtitle: Text('${f['friend_code']}', textDirection: TextDirection.ltr),
                 trailing: Wrap(
@@ -377,6 +387,7 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
                           builder: (_) => FriendChatScreen(
                             friendCode: f['friend_code'].toString(),
                             friendName: f['friend_name'].toString(),
+                            friendAvatar: (f['avatar'] ?? '').toString(),
                             myCode: _myCode,
                           ),
                         ),
@@ -398,6 +409,7 @@ class _FriendsChallengeScreenState extends State<FriendsChallengeScreen> {
           for (final ch in _challenges)
             Card(
               child: ListTile(
+                onLongPress: () => copyText(context, ch['challenge_code'].toString()),
                 leading: const Icon(Icons.emoji_events, color: Colors.amber),
                 title: Text('${ch['title']} (${ch['challenge_code']})'),
                 subtitle: Text(
@@ -436,14 +448,42 @@ class _OfflineBanner extends StatelessWidget {
   }
 }
 
+class _ChatTheme {
+  final String id;
+  final String ar;
+  final String en;
+  final List<Color>? bg;
+  final Color? mine;
+  final Color? theirs;
+  final Color? mineText;
+  final Color? theirsText;
+  const _ChatTheme(this.id, this.ar, this.en, this.bg, this.mine, this.theirs, this.mineText, this.theirsText);
+}
+
+const List<_ChatTheme> _chatThemes = [
+  _ChatTheme('default', 'الافتراضي', 'Default', null, null, null, null, null),
+  _ChatTheme('ocean', '🌊 محيط', '🌊 Ocean', [Color(0xFFE0F2FE), Color(0xFFBAE6FD)], Color(0xFF0EA5E9),
+      Color(0xFFFFFFFF), Color(0xFFFFFFFF), Color(0xFF0F172A)),
+  _ChatTheme('sunset', '🌅 غروب', '🌅 Sunset', [Color(0xFFFFEDD5), Color(0xFFFECACA)], Color(0xFFF97316),
+      Color(0xFFFFFFFF), Color(0xFFFFFFFF), Color(0xFF1F2937)),
+  _ChatTheme('forest', '🌿 غابة', '🌿 Forest', [Color(0xFFDCFCE7), Color(0xFFBBF7D0)], Color(0xFF16A34A),
+      Color(0xFFFFFFFF), Color(0xFFFFFFFF), Color(0xFF14532D)),
+  _ChatTheme('rose', '🌸 وردي', '🌸 Rose', [Color(0xFFFCE7F3), Color(0xFFFBCFE8)], Color(0xFFDB2777),
+      Color(0xFFFFFFFF), Color(0xFFFFFFFF), Color(0xFF500724)),
+  _ChatTheme('night', '🌙 ليلي', '🌙 Night', [Color(0xFF0F172A), Color(0xFF1E1B4B)], Color(0xFF6366F1),
+      Color(0xFF334155), Color(0xFFFFFFFF), Color(0xFFF8FAFC)),
+];
+
 class FriendChatScreen extends StatefulWidget {
   final String friendCode;
   final String friendName;
+  final String friendAvatar;
   final String myCode;
   const FriendChatScreen({
     super.key,
     required this.friendCode,
     required this.friendName,
+    this.friendAvatar = '',
     required this.myCode,
   });
 
@@ -455,44 +495,32 @@ class _FriendChatScreenState extends State<FriendChatScreen> {
   final _msgCtrl = TextEditingController();
   final _scroll = ScrollController();
   List<Map<String, dynamic>> _msgs = [];
-  Map<String, dynamic> _profile = const {};
-  ChatTheme _theme = kChatThemes.first;
   bool _sending = false;
+  String _themeId = 'default';
 
-  String get _themeKey => 'chat_theme_${widget.friendCode}';
+  _ChatTheme get _theme => _chatThemes.firstWhere((t) => t.id == _themeId, orElse: () => _chatThemes.first);
 
   @override
   void initState() {
     super.initState();
     _load();
-    _loadTheme();
-    OnlineSyncService.profileWithAvatar(widget.friendCode).then((p) {
-      if (mounted) setState(() => _profile = p);
-    });
     OnlineSyncService.changes.addListener(_load);
-  }
-
-  @override
-  void dispose() {
-    OnlineSyncService.changes.removeListener(_load);
-    _msgCtrl.dispose();
-    _scroll.dispose();
-    super.dispose();
+    _loadTheme();
   }
 
   Future<void> _loadTheme() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final id = prefs.getString(_themeKey);
-      if (mounted) setState(() => _theme = chatThemeById(id));
+      final p = await SharedPreferences.getInstance();
+      final id = p.getString('chat_theme_${widget.friendCode}');
+      if (id != null && mounted) setState(() => _themeId = id);
     } catch (_) {}
   }
 
-  Future<void> _setTheme(ChatTheme t) async {
-    setState(() => _theme = t);
+  Future<void> _setTheme(String id) async {
+    setState(() => _themeId = id);
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_themeKey, t.id);
+      final p = await SharedPreferences.getInstance();
+      await p.setString('chat_theme_${widget.friendCode}', id);
     } catch (_) {}
   }
 
@@ -507,22 +535,23 @@ class _FriendChatScreenState extends State<FriendChatScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(tr(ctx, '🎨 ثيم المحادثة', '🎨 Chat theme'),
+              Text(tr(ctx, 'ثيم المحادثة', 'Chat theme'),
                   style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
               const SizedBox(height: 12),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  for (final t in kChatThemes)
+                  for (final t in _chatThemes)
                     ChoiceChip(
-                      avatar: t.useScheme
-                          ? null
-                          : CircleAvatar(backgroundColor: t.mine, radius: 8),
+                      avatar: CircleAvatar(
+                        radius: 9,
+                        backgroundColor: t.mine ?? Theme.of(ctx).colorScheme.primary,
+                      ),
                       label: Text(isAr(ctx) ? t.ar : t.en),
-                      selected: _theme.id == t.id,
+                      selected: _themeId == t.id,
                       onSelected: (_) {
-                        _setTheme(t);
+                        _setTheme(t.id);
                         Navigator.pop(ctx);
                       },
                     ),
@@ -533,6 +562,69 @@ class _FriendChatScreenState extends State<FriendChatScreen> {
         ),
       ),
     );
+  }
+
+  void _messageMenu(Map<String, dynamic> m) {
+    final text = m['body'].toString();
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.copy_rounded),
+              title: Text(tr(ctx, 'نسخ النص', 'Copy text')),
+              onTap: () {
+                Navigator.pop(ctx);
+                copyText(context, text);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.select_all_rounded),
+              title: Text(tr(ctx, 'تحديد جزء من النص', 'Select part of the text')),
+              onTap: () {
+                Navigator.pop(ctx);
+                showDialog<void>(
+                  context: context,
+                  builder: (dctx) => AlertDialog(
+                    content: SingleChildScrollView(child: SelectableText(text)),
+                    actions: [
+                      TextButton(
+                        onPressed: () {
+                          Navigator.pop(dctx);
+                          copyText(context, text);
+                        },
+                        child: Text(tr(dctx, 'نسخ الكل', 'Copy all')),
+                      ),
+                      TextButton(onPressed: () => Navigator.pop(dctx), child: Text(tr(dctx, 'إغلاق', 'Close'))),
+                    ],
+                  ),
+                );
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline_rounded, color: Colors.red),
+              title: Text(tr(ctx, 'حذف من عندي', 'Delete for me'), style: const TextStyle(color: Colors.red)),
+              onTap: () async {
+                Navigator.pop(ctx);
+                await LocalDB.instance.deleteMessage(m['id'] as int);
+                await _load();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    OnlineSyncService.changes.removeListener(_load);
+    _msgCtrl.dispose();
+    _scroll.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -573,92 +665,90 @@ class _FriendChatScreenState extends State<FriendChatScreen> {
     }
   }
 
-  /// نسخ نص من المحادثة: رسالة كاملة، أو تحديد جزء منها، أو المحادثة كلها
-  void _messageMenu(Map<String, dynamic> m) {
-    final body = m['body'].toString();
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.copy_rounded),
-              title: Text(tr(ctx, 'نسخ الرسالة', 'Copy message')),
-              onTap: () {
-                Navigator.pop(ctx);
-                copyText(context, body);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.select_all_rounded),
-              title: Text(tr(ctx, 'تحديد جزء من النص ونسخه', 'Select part of the text')),
-              onTap: () {
-                Navigator.pop(ctx);
-                _selectDialog(body);
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _selectDialog(String body) {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        content: SingleChildScrollView(child: SelectableText(body, style: const TextStyle(height: 1.6))),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr(ctx, 'إغلاق', 'Close'))),
-          FilledButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              copyText(context, body);
-            },
-            child: Text(tr(ctx, 'نسخ الكل', 'Copy all')),
-          ),
-        ],
-      ),
-    );
-  }
-
-  String get _wholeChat {
-    final me = tr(context, 'أنا', 'Me');
-    return _msgs
-        .map((m) => '${m['sender_code'] == widget.myCode ? me : widget.friendName}: ${m['body']}')
-        .join('\n');
-  }
-
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final bg = _theme.useScheme ? null : _theme.bg;
-    final mineColor = _theme.useScheme ? cs.primaryContainer : _theme.mine;
-    final theirsColor = _theme.useScheme ? cs.surfaceContainerHighest : _theme.theirs;
-    final mineText = _theme.useScheme ? cs.onPrimaryContainer : _theme.mineText;
-    final theirsText = _theme.useScheme ? cs.onSurface : _theme.theirsText;
-    final dark = bg != null && bg.computeLuminance() < 0.3;
-
+    final t = _theme;
+    final verified = OnlineSyncService.isVerified(widget.friendCode);
+    final content = Column(
+      children: [
+        if (!OnlineSyncService.isConfigured)
+          const Padding(padding: EdgeInsets.all(12), child: _OfflineBanner()),
+        Expanded(
+          child: ListView.builder(
+            controller: _scroll,
+            padding: const EdgeInsets.all(12),
+            itemCount: _msgs.length,
+            itemBuilder: (_, i) {
+              final m = _msgs[i];
+              final isMine = m['sender_code'] == widget.myCode;
+              final bubble = isMine ? (t.mine ?? cs.primaryContainer) : (t.theirs ?? cs.surfaceContainerHighest);
+              final fg = isMine ? t.mineText : t.theirsText;
+              return Align(
+                alignment: isMine ? AlignmentDirectional.centerEnd : AlignmentDirectional.centerStart,
+                child: GestureDetector(
+                  onLongPress: () => _messageMenu(m),
+                  child: Container(
+                    constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.78),
+                    margin: const EdgeInsets.symmetric(vertical: 4),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: bubble,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Text(m['body'].toString(), style: fg == null ? null : TextStyle(color: fg)),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        SafeArea(
+          top: false,
+          child: Container(
+            color: t.bg == null ? null : cs.surface.withAlpha(t.id == 'night' ? 0 : 200),
+            padding: const EdgeInsets.all(8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _msgCtrl,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _send(),
+                    decoration: InputDecoration(
+                      hintText: tr(context, 'اكتب رسالتك...', 'Type a message...'),
+                      filled: t.bg != null,
+                      fillColor: t.id == 'night' ? const Color(0xFF334155) : Colors.white,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(24)),
+                    ),
+                    style: t.id == 'night' ? const TextStyle(color: Colors.white) : null,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  onPressed: _sending ? null : _send,
+                  icon: const Icon(Icons.send),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
     return Scaffold(
-      backgroundColor: bg,
       appBar: AppBar(
+        titleSpacing: 0,
         title: Row(
           children: [
-            UserAvatar(name: widget.friendName, b64: _profile['avatar']?.toString(), radius: 17),
+            UserAvatar(name: widget.friendName, b64: widget.friendAvatar, radius: 17, verified: verified),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  NameWithBadge(
-                    name: widget.friendName,
-                    verified: _profile['verified'] == true,
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                  ),
+                  NameWithBadge(name: widget.friendName, verified: verified, style: const TextStyle(fontSize: 17)),
                   Text(widget.friendCode,
-                      textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11)),
+                      textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.normal)),
                 ],
               ),
             ),
@@ -667,88 +757,19 @@ class _FriendChatScreenState extends State<FriendChatScreen> {
         actions: [
           IconButton(
             tooltip: tr(context, 'ثيم المحادثة', 'Chat theme'),
-            icon: const Icon(Icons.palette_outlined),
             onPressed: _pickTheme,
-          ),
-          IconButton(
-            tooltip: tr(context, 'نسخ المحادثة', 'Copy chat'),
-            icon: const Icon(Icons.copy_all_rounded),
-            onPressed: _msgs.isEmpty ? null : () => copyText(context, _wholeChat),
+            icon: const Icon(Icons.palette_outlined),
           ),
         ],
       ),
-      body: Column(
-        children: [
-          if (!OnlineSyncService.isConfigured)
-            const Padding(padding: EdgeInsets.all(12), child: _OfflineBanner()),
-          Expanded(
-            child: ListView.builder(
-              controller: _scroll,
-              padding: const EdgeInsets.all(12),
-              itemCount: _msgs.length,
-              itemBuilder: (_, i) {
-                final m = _msgs[i];
-                final isMine = m['sender_code'] == widget.myCode;
-                final bubble = GestureDetector(
-                  onLongPress: () => _messageMenu(m),
-                  child: Container(
-                    constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.72),
-                    margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 6),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: isMine ? mineColor : theirsColor,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Text(m['body'].toString(),
-                        style: TextStyle(color: isMine ? mineText : theirsText, height: 1.45)),
-                  ),
-                );
-                return Align(
-                  alignment: isMine ? AlignmentDirectional.centerEnd : AlignmentDirectional.centerStart,
-                  child: isMine
-                      ? bubble
-                      : Row(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            UserAvatar(name: widget.friendName, b64: _profile['avatar']?.toString(), radius: 14),
-                            Flexible(child: bubble),
-                          ],
-                        ),
-                );
-              },
-            ),
-          ),
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.all(8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _msgCtrl,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _send(),
-                      style: TextStyle(color: dark ? Colors.white : null),
-                      decoration: InputDecoration(
-                        hintText: tr(context, 'اكتب رسالتك...', 'Type a message...'),
-                        hintStyle: TextStyle(color: dark ? Colors.white54 : null),
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(24)),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.filled(
-                    onPressed: _sending ? null : _send,
-                    icon: const Icon(Icons.send),
-                  ),
-                ],
+      body: t.bg == null
+          ? content
+          : Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(colors: t.bg!, begin: Alignment.topCenter, end: Alignment.bottomCenter),
               ),
+              child: content,
             ),
-          ),
-        ],
-      ),
     );
   }
 }

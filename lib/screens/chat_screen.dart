@@ -8,9 +8,7 @@ import '../widgets.dart';
 
 /// محادثة ذكية عن الملف الحالي (بذاكرة للمحادثة)
 class AiChatScreen extends StatefulWidget {
-  /// رقم المحادثة المحفوظة (لو فُتحت من المحفوظات) لتُحدَّث بدل إنشاء نسخة جديدة
-  final int? resultId;
-  const AiChatScreen({super.key, this.resultId});
+  const AiChatScreen({super.key});
 
   @override
   State<AiChatScreen> createState() => _AiChatScreenState();
@@ -21,29 +19,6 @@ class _AiChatScreenState extends State<AiChatScreen> {
   final _ctrl = TextEditingController();
   final _scroll = ScrollController();
   bool _sending = false;
-  int? _resultId;
-
-  @override
-  void initState() {
-    super.initState();
-    _resultId = widget.resultId;
-  }
-
-  /// يحفظ المحادثة بعد كل رد (دائم، ويظهر داخل زر "اسأل عن الملف")
-  Future<void> _persist() async {
-    final cid = _ss.contentId;
-    if (cid == null || _ss.chat.isEmpty) return;
-    final data = jsonEncode(_ss.chat);
-    try {
-      if (_resultId == null) {
-        final first = (_ss.chat.first['text'] ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
-        final title = first.length > 40 ? '${first.substring(0, 40)}…' : first;
-        _resultId = await LocalDB.instance.saveResult(cid, 'chat', title.isEmpty ? '—' : title, data);
-      } else {
-        await LocalDB.instance.updateResult(_resultId!, data);
-      }
-    } catch (_) {}
-  }
 
   @override
   void dispose() {
@@ -78,7 +53,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
     _toBottom();
     try {
       await future;
-      await _persist();
+      await _persist(q);
     } catch (e) {
       if (mounted) {
         _ctrl.text = q;
@@ -87,6 +62,24 @@ class _AiChatScreenState extends State<AiChatScreen> {
     } finally {
       if (mounted) setState(() => _sending = false);
       _toBottom();
+    }
+  }
+
+  /// يحفظ المحادثة في قاعدة البيانات (تُحدَّث نفس المحادثة بدل إنشاء نسخة جديدة)
+  Future<void> _persist(String firstQuestion) async {
+    final body = jsonEncode(_ss.chat);
+    final id = _ss.chatOutputId;
+    if (id == null) {
+      final t = firstQuestion.length > 50 ? '${firstQuestion.substring(0, 50)}…' : firstQuestion;
+      _ss.chatOutputId = await LocalDB.instance.saveOutput(
+        tool: 'chat',
+        title: t,
+        body: body,
+        contentId: _ss.contentId,
+        contentTitle: _ss.contentTitle,
+      );
+    } else {
+      await LocalDB.instance.updateOutput(id, body: body);
     }
   }
 
@@ -104,8 +97,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
             onPressed: _sending
                 ? null
                 : () => setState(() {
-                      _ss.chat.clear();
-                      _resultId = null;
+                      _ss.chat = [];
+                      _ss.chatOutputId = null;
                     }),
           ),
         ],

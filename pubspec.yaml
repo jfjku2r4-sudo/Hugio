@@ -23,9 +23,10 @@ dependencies:
   image: 4.5.4
   share_plus: ^10.1.4
   path_provider: ^2.1.4
-  url_launcher: ^6.3.1
-  flutter_local_notifications: ^19.4.2
-  flutter_background_service: ^5.1.0
+  crypto: ^3.0.3
+  url_launcher: ^6.3.0
+  flutter_local_notifications: ^21.0.0
+  timezone: any
 
 dev_dependencies:
   flutter_test:
@@ -35,5 +36,8 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - assets/developer.png
-    - assets/app_logo.png
+    - assets/
+
+# تثبيت إصدارات متوافقة: image 4.11 يحتاج archive أحدث من 4.0.9 ولا يتوافق معه
+dependency_overrides:
+  archive: 4.0.9

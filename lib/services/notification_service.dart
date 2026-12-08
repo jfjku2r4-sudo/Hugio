@@ -1,179 +1,246 @@
-import 'dart:async';
-import 'dart:ui';
-import 'package:flutter/widgets.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:timezone/timezone.dart' as tz;
 import 'local_db.dart';
-import 'sync_service.dart';
+import 'text_utils.dart';
 
-const String _svcChannelId = 'studyspark_service';
-const String _msgChannelId = 'studyspark_messages';
-
-final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
-
-/// إشعارات حقيقية تصل حتى والتطبيق مقفول:
-/// خدمة أمامية (Foreground Service) تسحب رسائل الأصدقاء كل 5 ثوانٍ وتظهرها كإشعار.
-/// (لا تحتاج سيرفر إضافي ولا Firebase Cloud Messaging.)
+/// الإشعارات الحقيقية للتطبيق:
+///  - انتهاء جلسة البومودورو (تعمل والتطبيق مغلق)
+///  - تذكير بمواعيد الجدول الدراسي قبل البدء بـ 10 دقائق (تعمل والتطبيق مغلق)
+///  - رسائل وتحديات الأصدقاء: فورًا ما دام التطبيق مفتوحًا أو في الخلفية (لحين يوقفه النظام)
 class NotificationService {
-  static bool _pluginReady = false;
+  static final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
+  static bool _ready = false;
 
-  static Future<void> _initPlugin() async {
-    if (_pluginReady) return;
-    const init = InitializationSettings(
-      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
-    );
-    await _plugin.initialize(init);
-    final android = _plugin
-        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-    await android?.createNotificationChannel(const AndroidNotificationChannel(
-      _msgChannelId,
-      'رسائل الأصدقاء',
-      description: 'رسائل وتحديات الأصدقاء',
-      importance: Importance.high,
-    ));
-    await android?.createNotificationChannel(const AndroidNotificationChannel(
-      _svcChannelId,
-      'خدمة الإشعارات',
-      description: 'تبقي التطبيق متصلاً لاستقبال الرسائل',
-      importance: Importance.low,
-    ));
-    _pluginReady = true;
-  }
+  static const int _pomodoroId = 100;
+  static const int _studyBase = 2000;
+  static const int _studyMax = 2999;
 
-  /// يُستدعى مرة عند تشغيل التطبيق
-  static Future<void> configure() async {
+  // مفاتيح الإعدادات
+  static const String kMessages = 'notif_messages';
+  static const String kStudy = 'notif_study';
+  static const String kFocus = 'notif_focus';
+
+  static Future<void> init() async {
+    if (_ready) return;
     try {
-      await _initPlugin();
-      await FlutterBackgroundService().configure(
-        androidConfiguration: AndroidConfiguration(
-          onStart: onServiceStart,
-          autoStart: false,
-          autoStartOnBoot: true,
-          isForegroundMode: true,
-          notificationChannelId: _svcChannelId,
-          initialNotificationTitle: 'StudySpark',
-          initialNotificationContent: 'الإشعارات مفعّلة',
-          foregroundServiceNotificationId: 7421,
-          foregroundServiceTypes: [AndroidForegroundType.specialUse],
-        ),
-        iosConfiguration: IosConfiguration(autoStart: false),
-      );
+      const android = AndroidInitializationSettings('@mipmap/ic_launcher');
+      await _plugin.initialize(settings: const InitializationSettings(android: android));
+      _ready = true;
     } catch (_) {}
   }
 
-  static Future<bool> isEnabled() async {
+  static Future<void> requestPermission() async {
+    try {
+      final impl = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      await impl?.requestNotificationsPermission();
+    } catch (_) {}
+  }
+
+  static Future<bool> isEnabled(String key) async {
     try {
       final p = await SharedPreferences.getInstance();
-      return p.getBool('notif_enabled') ?? true;
+      return p.getBool(key) ?? true;
     } catch (_) {
       return true;
     }
   }
 
-  static Future<bool> requestPermission() async {
+  static Future<void> setEnabled(String key, bool v) async {
     try {
-      await _initPlugin();
-      final android = _plugin
-          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-      return await android?.requestNotificationsPermission() ?? true;
+      final p = await SharedPreferences.getInstance();
+      await p.setBool(key, v);
+    } catch (_) {}
+    if (key == kStudy) {
+      if (v) {
+        await rescheduleStudyReminders();
+      } else {
+        await _cancelStudy();
+      }
+    }
+    if (key == kFocus && !v) await cancelPomodoro();
+  }
+
+  static Future<bool> _ar() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      return (p.getString('lang') ?? 'ar') == 'ar';
     } catch (_) {
-      return false;
+      return true;
     }
   }
 
-  /// يشغّل خدمة الإشعارات (لو مفعّلة في الإعدادات)
-  static Future<void> enable() async {
-    try {
-      if (!await isEnabled() || !OnlineSyncService.isConfigured) return;
-      await requestPermission();
-      final service = FlutterBackgroundService();
-      if (!await service.isRunning()) {
-        await service.startService();
-      }
-      // الخدمة تبدأ بافتراض أن التطبيق في الخلفية؛ نبلغها بحالته الحالية
-      await Future<void>.delayed(const Duration(seconds: 2));
-      setForeground(WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
-    } catch (_) {}
+  static NotificationDetails _details(String channelId, String channelName, {bool high = true}) {
+    return NotificationDetails(
+      android: AndroidNotificationDetails(
+        channelId,
+        channelName,
+        importance: high ? Importance.high : Importance.defaultImportance,
+        priority: high ? Priority.high : Priority.defaultPriority,
+      ),
+    );
   }
 
-  static Future<void> setEnabled(bool on) async {
-    try {
-      final p = await SharedPreferences.getInstance();
-      await p.setBool('notif_enabled', on);
-    } catch (_) {}
-    if (on) {
-      await enable();
-    } else {
-      await disable();
-    }
-  }
+  // ------------------------------------------------------------ اختبار
 
-  static Future<void> disable() async {
+  static Future<void> showTest() async {
+    await init();
+    final ar = await _ar();
     try {
-      final service = FlutterBackgroundService();
-      if (await service.isRunning()) service.invoke('stopService');
-    } catch (_) {}
-  }
-
-  /// التطبيق ظاهر أمام المستخدم؟ (وقتها لا تسحب الخدمة ولا تُظهر إشعارات)
-  static void setForeground(bool fg) {
-    try {
-      FlutterBackgroundService().invoke('fg', {'v': fg});
-    } catch (_) {}
-  }
-
-  static Future<void> _showNotes(List<IncomingNote> notes) async {
-    for (final n in notes) {
       await _plugin.show(
-        n.id,
-        n.fromName,
-        n.body,
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            _msgChannelId,
-            'رسائل الأصدقاء',
-            channelDescription: 'رسائل وتحديات الأصدقاء',
-            importance: Importance.high,
-            priority: Priority.high,
-          ),
-        ),
+        id: 1,
+        title: ar ? 'الإشعارات تعمل ✅' : 'Notifications work ✅',
+        body: ar ? 'ستصلك رسائل أصدقائك وتذكيرات المذاكرة هنا.' : 'You will get friend messages and study reminders here.',
+        notificationDetails: _details('messages', ar ? 'الرسائل' : 'Messages'),
       );
+    } catch (_) {}
+  }
+
+  // ------------------------------------------------------------ الرسائل
+
+  static Future<void> showMessage({required String title, required String body, required int id}) async {
+    if (!await isEnabled(kMessages)) return;
+    await init();
+    try {
+      final ar = await _ar();
+      await _plugin.show(
+        id: id,
+        title: title,
+        body: body,
+        notificationDetails: _details('messages', ar ? 'الرسائل' : 'Messages'),
+      );
+    } catch (_) {}
+  }
+
+  // ------------------------------------------------------------ البومودورو
+
+  static Future<void> schedulePomodoro(Duration after, {required bool finishedWork}) async {
+    if (!await isEnabled(kFocus)) return;
+    await init();
+    final ar = await _ar();
+    final title = finishedWork
+        ? (ar ? '🎉 انتهت جلسة التركيز' : '🎉 Focus session finished')
+        : (ar ? '⏰ انتهت الاستراحة' : '⏰ Break is over');
+    final body = finishedWork
+        ? (ar ? 'أحسنت! خذ استراحة قصيرة.' : 'Well done! Take a short break.')
+        : (ar ? 'هيا نكمل المذاكرة.' : 'Let us get back to studying.');
+    final when = tz.TZDateTime.from(DateTime.now().add(after), tz.UTC);
+    final d = _details('focus', ar ? 'التركيز' : 'Focus');
+    try {
+      await _plugin.zonedSchedule(
+        id: _pomodoroId,
+        title: title,
+        body: body,
+        scheduledDate: when,
+        notificationDetails: d,
+        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+      );
+    } catch (_) {
+      try {
+        await _plugin.zonedSchedule(
+          id: _pomodoroId,
+          title: title,
+          body: body,
+          scheduledDate: when,
+          notificationDetails: d,
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        );
+      } catch (_) {}
     }
   }
-}
 
-/// نقطة دخول الخدمة (تعمل في isolate منفصل حتى لو التطبيق مغلق)
-@pragma('vm:entry-point')
-Future<void> onServiceStart(ServiceInstance service) async {
-  DartPluginRegistrant.ensureInitialized();
-  await NotificationService._initPlugin();
-  await LocalDB.instance.init();
-
-  var appForeground = false;
-  service.on('fg').listen((event) {
-    appForeground = (event?['v'] ?? false) == true;
-  });
-  service.on('stopService').listen((_) {
-    service.stopSelf();
-  });
-
-  OnlineSyncService.onIncoming = NotificationService._showNotes;
-
-  Timer.periodic(const Duration(seconds: 5), (t) async {
-    if (appForeground) return;
+  static Future<void> cancelPomodoro() async {
     try {
-      final p = await SharedPreferences.getInstance();
-      await p.reload();
-      final enabled = p.getBool('notif_enabled') ?? true;
-      final code = p.getString('my_code') ?? '';
-      if (!enabled || code.isEmpty) {
-        t.cancel();
-        service.stopSelf();
-        return;
-      }
-      OnlineSyncService.attach(code);
-      await OnlineSyncService.pollOnce();
+      await _plugin.cancel(id: _pomodoroId);
     } catch (_) {}
-  });
+  }
+
+  // ------------------------------------------------------------ تذكير الجدول الدراسي
+
+  static int? _weekday(String day) {
+    final d = day.toLowerCase();
+    const table = <String, int>{
+      'الاثنين': 1, 'الإثنين': 1, 'monday': 1, 'mon': 1,
+      'الثلاثاء': 2, 'tuesday': 2, 'tue': 2,
+      'الأربعاء': 3, 'الاربعاء': 3, 'wednesday': 3, 'wed': 3,
+      'الخميس': 4, 'thursday': 4, 'thu': 4,
+      'الجمعة': 5, 'friday': 5, 'fri': 5,
+      'السبت': 6, 'saturday': 6, 'sat': 6,
+      'الأحد': 7, 'الاحد': 7, 'sunday': 7, 'sun': 7,
+    };
+    for (final e in table.entries) {
+      if (d.contains(e.key)) return e.value;
+    }
+    return null;
+  }
+
+  /// يستخرج (ساعة، دقيقة) من نص مثل "4:30 PM" أو "٠٤:٣٠ م" أو "16:00"
+  static List<int>? _time(String raw) {
+    final t = toWestern(raw).toLowerCase();
+    final m = RegExp(r'(\d{1,2})\s*[:.٫]\s*(\d{2})').firstMatch(t) ?? RegExp(r'(\d{1,2})()').firstMatch(t);
+    if (m == null) return null;
+    var h = int.tryParse(m.group(1) ?? '');
+    final min = int.tryParse(m.group(2) ?? '') ?? 0;
+    if (h == null || h > 23 || min > 59) return null;
+    final pm = t.contains('pm') || t.contains('مساء') || RegExp(r'(^|\s)م($|\s)').hasMatch(t);
+    final am = t.contains('am') || t.contains('صباح') || RegExp(r'(^|\s)ص($|\s)').hasMatch(t);
+    if (pm && h < 12) h += 12;
+    if (am && h == 12) h = 0;
+    return [h, min];
+  }
+
+  static Future<void> _cancelStudy() async {
+    try {
+      final pending = await _plugin.pendingNotificationRequests();
+      for (final p in pending) {
+        if (p.id >= _studyBase && p.id <= _studyMax) {
+          await _plugin.cancel(id: p.id);
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// يعيد جدولة تذكيرات الأسبوعين القادمين لكل مادة في الجدول (10 دقائق قبل الموعد)
+  static Future<void> rescheduleStudyReminders() async {
+    if (!await isEnabled(kStudy)) return;
+    await init();
+    await _cancelStudy();
+    try {
+      final ar = await _ar();
+      final items = await LocalDB.instance.getSchedule();
+      final now = DateTime.now();
+      var id = _studyBase;
+      for (final it in items) {
+        final wd = _weekday((it['day_name'] ?? '').toString());
+        final hm = _time((it['start_time'] ?? '').toString());
+        if (wd == null || hm == null) continue;
+        final subject = (it['subject'] ?? '').toString();
+        final mins = it['duration_mins'];
+        for (var add = 0; add < 14; add++) {
+          final day = DateTime(now.year, now.month, now.day).add(Duration(days: add));
+          if (day.weekday != wd) continue;
+          final start = DateTime(day.year, day.month, day.day, hm[0], hm[1]);
+          final remind = start.subtract(const Duration(minutes: 10));
+          if (!remind.isAfter(now)) continue;
+          if (id > _studyMax) return;
+          final d = _details('study', ar ? 'تذكير المذاكرة' : 'Study reminders');
+          final title = ar ? '📚 موعد مذاكرة: $subject' : '📚 Study time: $subject';
+          final body = ar
+              ? 'تبدأ بعد 10 دقائق${mins != null ? ' • المدة $mins دقيقة' : ''}'
+              : 'Starts in 10 minutes${mins != null ? ' • $mins min' : ''}';
+          final when = tz.TZDateTime.from(remind, tz.UTC);
+          try {
+            await _plugin.zonedSchedule(
+              id: id++,
+              title: title,
+              body: body,
+              scheduledDate: when,
+              notificationDetails: d,
+              androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+            );
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
 }

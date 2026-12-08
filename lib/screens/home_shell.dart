@@ -1,14 +1,16 @@
 import 'package:flutter/material.dart';
 import '../l10n.dart';
-import '../services/avatar_utils.dart';
 import '../services/local_db.dart';
 import '../services/notification_service.dart';
 import '../services/sync_service.dart';
-import 'comments_screen.dart';
+import '../services/update_service.dart';
 import 'studio_screen.dart';
 import 'pomodoro_schedule_screen.dart';
 import 'friends_challenge_screen.dart';
 import 'settings_developer_screen.dart';
+import 'assistant_screen.dart';
+import 'posts_screen.dart';
+import 'developer_screen.dart';
 
 class HomeShell extends StatefulWidget {
   const HomeShell({super.key});
@@ -25,6 +27,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _startSync();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) UpdateService.check(context);
+    });
   }
 
   @override
@@ -36,32 +41,30 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   Future<void> _startSync() async {
     final u = await LocalDB.instance.getCurrentUser();
     if (u == null) return;
-    final code = u['unique_code'].toString();
-    OnlineSyncService.start(code, u['name'].toString());
-    ensureAvatarUploaded(code, (u['cover_path'] ?? '').toString());
-    // إشعارات حقيقية حتى والتطبيق مقفول
-    NotificationService.enable();
+    OnlineSyncService.start(u['unique_code'].toString(), u['name'].toString());
+    // إشعارات حقيقية: إذن الإشعارات + الفحص الدوري في الخلفية + تذكير الجدول
+    await NotificationService.init();
+    await NotificationService.requestPermission();
+    await NotificationService.rescheduleStudyReminders();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // عند الرجوع للتطبيق نسحب الرسائل الجديدة فوراً
+    OnlineSyncService.appForeground = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed) {
-      // التطبيق ظاهر: نوقف سحب الخلفية ونسحب الرسائل هنا فوراً
-      NotificationService.setForeground(true);
-      _startSync();
-    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
-      // التطبيق في الخلفية: خدمة الإشعارات هي اللي بتسحب وتعرض الإشعارات
-      OnlineSyncService.stop();
-      NotificationService.setForeground(false);
+      OnlineSyncService.pollOnce();
     }
   }
 
   final _pages = const [
     StudioScreen(),
+    AssistantHub(),
     PomodoroScheduleScreen(),
     FriendsChallengeScreen(),
-    CommentsScreen(),
+    PostsScreen(),
     SettingsDeveloperScreen(),
+    DeveloperScreen(),
   ];
 
   @override
@@ -70,6 +73,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       // IndexedStack يحافظ على حالة كل تبويب (مؤقت البومودورو، المحتوى المستخرج...)
       body: IndexedStack(index: _index, children: _pages),
       bottomNavigationBar: NavigationBar(
+        height: 64,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
         selectedIndex: _index,
         onDestinationSelected: (i) => setState(() => _index = i),
         destinations: [
@@ -79,9 +84,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             label: tr(context, 'الاستوديو', 'Studio'),
           ),
           NavigationDestination(
+            icon: const Icon(Icons.smart_toy_outlined),
+            selectedIcon: const Icon(Icons.smart_toy),
+            label: tr(context, 'المساعد', 'Assistant'),
+          ),
+          NavigationDestination(
             icon: const Icon(Icons.timer_outlined),
             selectedIcon: const Icon(Icons.timer),
-            label: tr(context, 'التركيز والجدول', 'Focus & Plan'),
+            label: tr(context, 'التركيز', 'Focus'),
           ),
           NavigationDestination(
             icon: const Icon(Icons.groups_outlined),
@@ -91,12 +101,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           NavigationDestination(
             icon: const Icon(Icons.forum_outlined),
             selectedIcon: const Icon(Icons.forum),
-            label: tr(context, 'التعليقات', 'Comments'),
+            label: tr(context, 'المنشورات', 'Posts'),
           ),
           NavigationDestination(
             icon: const Icon(Icons.settings_outlined),
             selectedIcon: const Icon(Icons.settings),
             label: tr(context, 'الإعدادات', 'Settings'),
+          ),
+          NavigationDestination(
+            icon: const Icon(Icons.verified_outlined),
+            selectedIcon: const Icon(Icons.verified),
+            label: tr(context, 'المطور', 'Developer'),
           ),
         ],
       ),

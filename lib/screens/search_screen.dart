@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import '../l10n.dart';
-import '../saved_results.dart';
 import '../services/session.dart';
 import '../services/text_utils.dart';
 import '../widgets.dart';
+import 'tool_hub_screen.dart';
 
 /// بحث ذكي في المحتوى: عدد المرات + أماكن الظهور (دقائق أو صفحات) + مقتطفات
 class SearchScreen extends StatefulWidget {
@@ -30,7 +30,7 @@ class _SearchScreenState extends State<SearchScreen> {
     FocusScope.of(context).unfocus();
     final r = searchReport(_ss.units, _ss.content, _ss.unitKind, q.length > 100 ? q.substring(0, 100) : q, isAr(context));
     setState(() => _report = r);
-    saveBlocksResult(_ss.contentId, 'search', q, [ResultBlock('', r)], file: 'search.txt');
+    saveTextOutput('search', q.length > 60 ? q.substring(0, 60) : q, [ResultBlock('', r)]);
   }
 
   @override
